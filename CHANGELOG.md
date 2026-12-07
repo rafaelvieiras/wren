@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Changed
+- Releases are published, not left as drafts, so the apt repository
+  (`apt.rafaelvieiras.com`) can package each version automatically once its
+  tag builds. A tag whose build breaks is deleted and re-tagged.
+### Added
+- Install instructions for Debian and Ubuntu: the `.deb` is served by
+  `apt.rafaelvieiras.com`, and `apt` owns the upgrades from then on. The
+  package needs glibc 2.39 or newer (Debian 13+, Ubuntu 24.04+).
 
 ## [0.2.0] - 2026-08-27
 
