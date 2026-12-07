@@ -17,6 +17,8 @@ env:
   RELEASE_BODY: |
     See the assets below to download and install Wren.
 
+    > **Debian/Ubuntu:** install through `apt` — `curl -fsSL https://apt.rafaelvieiras.com/setup.sh | sudo sh`, then `sudo apt install wren` (Debian 13+, Ubuntu 24.04+). `apt` handles updates from then on.
+    >
     > **Heads-up:** Wren isn't code-signed yet, so your OS may warn that the app is "unrecognized":
     > - **Windows (SmartScreen):** click "More info" → "Run anyway".
     > - **macOS (Gatekeeper):** right-click the app → "Open" → "Open" again.
