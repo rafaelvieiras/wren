@@ -27,11 +27,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `apt.rafaelvieiras.com`, and `apt` owns the upgrades from then on. The
   package needs glibc 2.39 or newer (Debian 13+, Ubuntu 24.04+).
 ### Fixed
-- The Windows installer builds again. `ort-sys` 2.0.0-rc.12 symlinks the ONNX
-  Runtime DLLs next to the binary, and a runner without Windows Developer Mode
-  cannot create symlinks, so the build script fell back to a copy that aborted
-  with "The system cannot find the path specified". That setting is now enabled
-  for the build. (No change to the app itself.)
+- The Windows installer builds again. `ort-sys` 2.0.0-rc.12 links the ONNX
+  Runtime DLLs into `target/<triple>/release/build` and then into `examples` and
+  `deps` subdirectories that nothing creates, aborting with "The system cannot find
+  the path specified". The Windows job now creates them and enables Windows
+  Developer Mode, so the links can be made. (No change to the app itself.)
 
 ## [0.2.0] - 2026-08-27
 
