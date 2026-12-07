@@ -69,7 +69,10 @@ jobs:
           tagName: ${{ github.ref_name }}
           releaseName: "Wren ${{ github.ref_name }}"
           releaseBody: ${{ env.RELEASE_BODY }}
-          releaseDraft: true
+          # Published, not drafted: the apt repository (rafaelvieiras/apt) follows
+          # GitHub's "latest release" and can only package a release that exists.
+          # A tag whose build broke is deleted and re-tagged instead of hidden.
+          releaseDraft: false
           prerelease: false
           args: --target x86_64-unknown-linux-gnu
 
@@ -99,7 +102,7 @@ jobs:
           tagName: ${{ github.ref_name }}
           releaseName: "Wren ${{ github.ref_name }}"
           releaseBody: ${{ env.RELEASE_BODY }}
-          releaseDraft: true
+          releaseDraft: false
           prerelease: false
           args: --target x86_64-pc-windows-msvc
 
@@ -135,6 +138,6 @@ jobs:
           tagName: ${{ github.ref_name }}
           releaseName: "Wren ${{ github.ref_name }}"
           releaseBody: ${{ env.RELEASE_BODY }}
-          releaseDraft: true
+          releaseDraft: false
           prerelease: false
           args: --target aarch64-apple-darwin
