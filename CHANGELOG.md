@@ -28,9 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   package needs glibc 2.39 or newer (Debian 13+, Ubuntu 24.04+).
 ### Fixed
 - The Windows installer builds again. `ort-sys` 2.0.0-rc.12 copies the ONNX
-  Runtime DLLs into `target/<triple>/release/examples`, which a fresh runner does
-  not have, so the build aborted with "The system cannot find the path specified".
-  The directory is now created before the build. (No change to the app itself.)
+  Runtime DLLs into `target/<triple>/release`, `release/examples` and
+  `release/deps`, and a fresh runner only has the first one, so the build aborted
+  with "The system cannot find the path specified". Those directories are now
+  created before the build. (No change to the app itself.)
 
 ## [0.2.0] - 2026-08-27
 

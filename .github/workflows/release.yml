@@ -97,12 +97,29 @@ jobs:
 
       # ort-sys 2.0.0-rc.12 copies the ONNX Runtime DLLs into
       # `target/<triple>/release`, `release/examples` and `release/deps`, and
-      # unwraps the copy. Only `deps` exists on a fresh runner, so the build dies
-      # with "The system cannot find the path specified." (`dynamic_link.rs:42`).
-      # Upstream guards the missing directory from rc.14 on, but transcribe-rs
-      # still pins `ort = "=2.0.0-rc.12"`. Delete this step when it moves past it.
-      - name: Create the directory ort-sys copies the ONNX Runtime DLLs into
-        run: New-Item -ItemType Directory -Force -Path target/x86_64-pc-windows-msvc/release/examples | Out-Null
+      # unwraps the copy. A fresh runner only has `release`: `cargo` creates
+      # `deps` later than this build script runs, and `examples` only appears when
+      # something builds an example. The copy then dies with "The system cannot
+      # find the path specified" (`dynamic_link.rs:42`).
+      # Upstream guards the missing directories from ort-sys 2.0.0-rc.14 on, but
+      # transcribe-rs pins `ort = "=2.0.0-rc.12"`. Delete this step when it moves
+      # past rc.14.
+      - name: Create the directories ort-sys copies the ONNX Runtime DLLs into
+        shell: pwsh
+        run: |
+          # Ask cargo where the target directory is instead of guessing it from the
+          # workspace layout: the build runs with --target, so the profile
+          # directory is nested under the triple. Both layouts are created; the
+          # unused one costs nothing.
+          $targetDir = (cargo metadata --format-version 1 --no-deps | ConvertFrom-Json).target_directory
+          Write-Host "cargo target directory: $targetDir"
+          @("release", "release/examples", "release/deps",
+            "x86_64-pc-windows-msvc/release",
+            "x86_64-pc-windows-msvc/release/examples",
+            "x86_64-pc-windows-msvc/release/deps") | ForEach-Object {
+            New-Item -ItemType Directory -Force -Path (Join-Path $targetDir $_) | Out-Null
+          }
+          Get-ChildItem $targetDir -Recurse -Directory -Depth 3 | Select-Object -ExpandProperty FullName
 
       - name: Build and upload Windows installers
         uses: tauri-apps/tauri-action@v1.0.0
