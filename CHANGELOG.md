@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- Provider API keys no longer live in `settings.json`. They are stored in the
+  OS credential store — Keychain on macOS, Credential Manager on Windows, Secret
+  Service on Linux — and the settings file keeps only `api_key: null`. Existing
+  installs migrate on the first load: the key moves to the credential store and
+  the file is rewritten without it. Nothing changes in the UI or in how a
+  provider is configured.
+- When no credential store answers (a session without D-Bus, a container, a
+  minimal window manager), keys fall back to `secrets.json` next to
+  `settings.json`, created with mode `0600`. The backend in use is logged at
+  startup, so the downgrade is visible instead of silent.
 - Releases are published, not left as drafts, so the apt repository
   (`apt.rafaelvieiras.com`) can package each version automatically once its
   tag builds. A tag whose build breaks is deleted and re-tagged.

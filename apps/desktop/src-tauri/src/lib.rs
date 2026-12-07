@@ -828,6 +828,13 @@ pub fn run() {
             let log_dir = default_data_dir().join("logs");
             let logs = init_logging(log_dir.clone(), log_level_filter(settings.log_level));
             log::info!(target: "wren", "Wren starting");
+            // A credential store that isn't there silently means the keys sit in
+            // a 0600 file instead of the keychain — say which one is in use.
+            log::info!(
+                target: "wren::secrets",
+                "provider credentials: {}",
+                settings_store.secrets().backend().as_str()
+            );
 
             let history = Arc::new(JsonlHistoryStore::at_default_location());
             let recordings = Arc::new(WavRecordingStore::at_default_location());
