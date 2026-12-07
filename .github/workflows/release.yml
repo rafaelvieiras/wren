@@ -95,6 +95,15 @@ jobs:
         working-directory: apps/desktop
         run: npm ci
 
+      # ort-sys 2.0.0-rc.12 copies the ONNX Runtime DLLs into
+      # `target/<triple>/release`, `release/examples` and `release/deps`, and
+      # unwraps the copy. Only `deps` exists on a fresh runner, so the build dies
+      # with "The system cannot find the path specified." (`dynamic_link.rs:42`).
+      # Upstream guards the missing directory from rc.14 on, but transcribe-rs
+      # still pins `ort = "=2.0.0-rc.12"`. Delete this step when it moves past it.
+      - name: Create the directory ort-sys copies the ONNX Runtime DLLs into
+        run: New-Item -ItemType Directory -Force -Path target/x86_64-pc-windows-msvc/release/examples | Out-Null
+
       - name: Build and upload Windows installers
         uses: tauri-apps/tauri-action@v1.0.0
         env:
