@@ -1,5 +1,8 @@
 //! Phase 0 persistence adapters: settings in JSON, history in JSONL.
 //! (SQLite can replace the history in Phase 1 without touching the core.)
+//!
+//! Provider API keys are the exception: they are credentials, so they live in
+//! the OS credential store ([`SecretStore`]) and the JSON keeps only a `null`.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Cursor, Write};
@@ -10,6 +13,8 @@ use wren_core::{
     AudioClip, HistoryEntry, HistoryStore, PortError, RecordingStore, Settings, SettingsStore,
     Transcript,
 };
+
+use crate::secrets::SecretStore;
 
 fn storage_err<E: std::fmt::Display>(e: E) -> PortError {
     PortError::Storage(e.to_string())
@@ -25,15 +30,29 @@ pub fn default_data_dir() -> PathBuf {
 
 pub struct JsonSettingsStore {
     path: PathBuf,
+    secrets: SecretStore,
 }
 
 impl JsonSettingsStore {
     pub fn new(path: PathBuf) -> Self {
-        JsonSettingsStore { path }
+        // The fallback (only used when no keychain answers) sits next to the
+        // settings file, so one directory holds the whole configuration.
+        let secrets = SecretStore::new(path.with_file_name("secrets.json"));
+        JsonSettingsStore { path, secrets }
     }
 
     pub fn at_default_location() -> Self {
         Self::new(default_config_dir().join("settings.json"))
+    }
+
+    /// Same store with an explicit credential backend — tests, and callers who
+    /// must never touch the OS credential store.
+    pub fn with_secrets(path: PathBuf, secrets: SecretStore) -> Self {
+        JsonSettingsStore { path, secrets }
+    }
+
+    pub fn secrets(&self) -> &SecretStore {
+        &self.secrets
     }
 }
 
@@ -43,14 +62,67 @@ impl SettingsStore for JsonSettingsStore {
             return Ok(Settings::default());
         }
         let raw = fs::read_to_string(&self.path).map_err(storage_err)?;
-        serde_json::from_str(&raw).map_err(storage_err)
+        let mut settings: Settings = serde_json::from_str(&raw).map_err(storage_err)?;
+        self.rehydrate(&mut settings)?;
+        Ok(settings)
     }
 
     fn save(&self, settings: &Settings) -> Result<(), PortError> {
+        // Credentials are written FIRST. If the credential store refuses, the
+        // settings file is left untouched and the caller keeps the previous
+        // state, instead of persisting a configuration whose key was dropped.
+        for provider in &settings.providers {
+            self.secrets
+                .set(&provider.id, provider.api_key.as_deref())?;
+        }
+        self.write_file(settings)
+    }
+}
+
+impl JsonSettingsStore {
+    /// Puts the credentials back into the in-memory settings and, on an install
+    /// that predates the credential store, moves the keys out of the file.
+    ///
+    /// The app keeps working with `api_key` on `ProviderConfig` (the UI edits it
+    /// and the adapters read it); only the file on disk changes. An old
+    /// `settings.json` that still carries a plain-text key is migrated once: the
+    /// key goes to the credential store and the file is rewritten without it.
+    fn rehydrate(&self, settings: &mut Settings) -> Result<(), PortError> {
+        let mut migrated = false;
+        for provider in &mut settings.providers {
+            let from_file = provider.api_key.take().filter(|key| !key.trim().is_empty());
+            match from_file {
+                Some(key) => {
+                    self.secrets.set(&provider.id, Some(&key))?;
+                    provider.api_key = Some(key);
+                    migrated = true;
+                }
+                None => {
+                    provider.api_key = self.secrets.get(&provider.id)?;
+                }
+            }
+        }
+        if migrated {
+            log::info!(
+                "moved provider credentials out of settings.json into the {}",
+                self.secrets.backend().as_str()
+            );
+            self.write_file(settings)?;
+        }
+        Ok(())
+    }
+
+    /// Writes `settings.json` with every `api_key` blanked out. The field stays
+    /// in the JSON (as `null`) so the file still says where the key lives.
+    fn write_file(&self, settings: &Settings) -> Result<(), PortError> {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent).map_err(storage_err)?;
         }
-        let raw = serde_json::to_string_pretty(settings).map_err(storage_err)?;
+        let mut sanitized = settings.clone();
+        for provider in &mut sanitized.providers {
+            provider.api_key = None;
+        }
+        let raw = serde_json::to_string_pretty(&sanitized).map_err(storage_err)?;
         fs::write(&self.path, raw).map_err(storage_err)
     }
 }
@@ -62,7 +134,10 @@ pub struct JsonlHistoryStore {
 
 impl JsonlHistoryStore {
     pub fn new(path: PathBuf) -> Self {
-        JsonlHistoryStore { path, lock: Mutex::new(()) }
+        JsonlHistoryStore {
+            path,
+            lock: Mutex::new(()),
+        }
     }
 
     pub fn at_default_location() -> Self {
@@ -216,9 +291,97 @@ mod tests {
         dir
     }
 
+    /// Settings store with a file-backed credential store, so the test never
+    /// depends on (or writes to) the machine's keychain.
+    fn settings_store(dir: &std::path::Path) -> JsonSettingsStore {
+        JsonSettingsStore::with_secrets(
+            dir.join("settings.json"),
+            SecretStore::file_only(dir.join("secrets.json")),
+        )
+    }
+
+    fn settings_with_key(key: &str) -> Settings {
+        let mut settings = Settings::default();
+        settings.providers[0].api_key = Some(key.to_string());
+        settings
+    }
+
+    #[test]
+    fn the_api_key_never_reaches_the_settings_file() {
+        let dir = temp_dir("secrets-roundtrip");
+        let store = settings_store(&dir);
+        let id = Settings::default().providers[0].id.clone();
+
+        store.save(&settings_with_key("sk-live-123")).unwrap();
+
+        let on_disk = fs::read_to_string(dir.join("settings.json")).unwrap();
+        assert!(
+            !on_disk.contains("sk-live-123"),
+            "the key leaked into settings.json"
+        );
+        assert!(on_disk.contains("\"api_key\": null"));
+        assert!(fs::read_to_string(dir.join("secrets.json"))
+            .unwrap()
+            .contains("sk-live-123"));
+
+        // And it comes back on load, so the UI and the adapters see it.
+        let loaded = store.load().unwrap();
+        let provider = loaded.providers.iter().find(|p| p.id == id).unwrap();
+        assert_eq!(provider.api_key.as_deref(), Some("sk-live-123"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_plaintext_key_in_an_old_settings_file_is_migrated_on_load() {
+        let dir = temp_dir("secrets-migration");
+        let store = settings_store(&dir);
+        let settings = settings_with_key("sk-old-456");
+        fs::write(
+            dir.join("settings.json"),
+            serde_json::to_string_pretty(&settings).unwrap(),
+        )
+        .unwrap();
+
+        let loaded = store.load().unwrap();
+        assert_eq!(
+            loaded.providers[0].api_key.as_deref(),
+            Some("sk-old-456"),
+            "the key must survive the migration"
+        );
+
+        let on_disk = fs::read_to_string(dir.join("settings.json")).unwrap();
+        assert!(
+            !on_disk.contains("sk-old-456"),
+            "the file kept the plaintext key"
+        );
+        assert!(fs::read_to_string(dir.join("secrets.json"))
+            .unwrap()
+            .contains("sk-old-456"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clearing_the_key_in_the_ui_removes_it_from_the_credential_store() {
+        let dir = temp_dir("secrets-clear");
+        let store = settings_store(&dir);
+        store.save(&settings_with_key("sk-live-789")).unwrap();
+
+        let mut cleared = store.load().unwrap();
+        cleared.providers[0].api_key = None;
+        store.save(&cleared).unwrap();
+
+        assert_eq!(store.load().unwrap().providers[0].api_key, None);
+        assert_eq!(store.secrets().get(&cleared.providers[0].id).unwrap(), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     fn pcm_clip(duration_ms: u64) -> AudioClip {
         let samples: Vec<i16> = (0..(16 * duration_ms)).map(|i| (i % 100) as i16).collect();
-        AudioClip { samples, sample_rate: 16_000, duration_ms }
+        AudioClip {
+            samples,
+            sample_rate: 16_000,
+            duration_ms,
+        }
     }
 
     #[test]
@@ -278,8 +441,12 @@ mod tests {
         let old_line = r#"{"text":"old","language":"pt","provider_id":"groq","model":"m","audio_duration_ms":1000,"latency_ms":50,"created_at_ms":111}"#;
         fs::write(dir.join("history.jsonl"), format!("{old_line}\n")).unwrap();
 
-        let failed =
-            HistoryEntry::failed("network dropped".into(), Some("/tmp/rec.wav".into()), 9000, 222);
+        let failed = HistoryEntry::failed(
+            "network dropped".into(),
+            Some("/tmp/rec.wav".into()),
+            9000,
+            222,
+        );
         store.save(&failed).unwrap();
 
         let transcript = Transcript {
