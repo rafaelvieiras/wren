@@ -14,7 +14,7 @@
   "endpoint.hint.local": "URL of your OpenAI-compatible local server (whisper.cpp, LM Studio, Speaches…).",
   "apiKey.label.external": "API key",
   "apiKey.label.local": "API key (optional)",
-  "apiKey.hint.external": "Paste the provider's key. It's stored only on your machine.",
+  "apiKey.hint.external": "Paste the provider's key. It is saved in your system's credential store, not in the settings file.",
   "apiKey.hint.local": "Local servers usually don't require a key — leave it blank if yours doesn't ask for one.",
   "apiKey.placeholder.external": "paste the provider's key",
   "apiKey.placeholder.local": "(no key)",
