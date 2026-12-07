@@ -126,22 +126,25 @@ jobs:
             exit 1
           }
 
-      # The symlinks land in three directories, and creating a link needs the
-      # destination directory to exist. Ask cargo for the target directory instead
-      # of guessing the workspace layout. `target/release` is where build scripts
-      # run (host profile), which is the layout the panic reported.
+      # The symlinks land next to the build script's profile directory, and creating
+      # a link needs its destination directory to exist. rc.12 gets that directory
+      # wrong: `OUT_DIR.ancestors().nth(3)` resolves to `<target>/<triple>/release/build`
+      # instead of `release`, so it writes the DLLs into `release/build` (visible in
+      # its own `cargo:rerun-if-changed` lines) and then looks for
+      # `release/build/examples` and `release/build/deps`, which nothing creates.
+      # rc.14 fixed this by asking cargo for the target directory.
       - name: Create the directories ort-sys links the ONNX Runtime DLLs into
         shell: pwsh
         run: |
           $targetDir = (cargo metadata --format-version 1 --no-deps | ConvertFrom-Json).target_directory
           Write-Host "cargo target directory: $targetDir"
-          @("release", "release/examples", "release/deps",
-            "x86_64-pc-windows-msvc/release",
-            "x86_64-pc-windows-msvc/release/examples",
-            "x86_64-pc-windows-msvc/release/deps") | ForEach-Object {
-            New-Item -ItemType Directory -Force -Path (Join-Path $targetDir $_) | Out-Null
+          @("x86_64-pc-windows-msvc/release/build", "release/build") | ForEach-Object {
+            $root = Join-Path $targetDir $_
+            @("", "examples", "deps") | ForEach-Object {
+              New-Item -ItemType Directory -Force -Path (Join-Path $root $_) | Out-Null
+            }
+            Get-ChildItem $root -Directory | Select-Object -ExpandProperty FullName
           }
-          Get-ChildItem $targetDir -Recurse -Directory -Depth 3 | Select-Object -ExpandProperty FullName
 
       - name: Build and upload Windows installers
         uses: tauri-apps/tauri-action@v1.0.0
