@@ -67,9 +67,27 @@ them.
 
 ## Install
 
-> Wren is pre-1.0 and under active development. Pre-built binaries will be
-> published on the [Releases](https://github.com/rafaelvieiras/wren/releases)
-> page as they become available. For now, build from source (below).
+Pre-built binaries are on the [Releases](https://github.com/rafaelvieiras/wren/releases)
+page: `.deb` and `.AppImage` for Linux (x86_64), `.msi`/`.exe` for Windows, and
+`.dmg` for Apple Silicon macOS. Wren is not code-signed yet, so SmartScreen on
+Windows and Gatekeeper on macOS warn on first launch — the workarounds are in
+the release notes.
+
+### Debian and Ubuntu
+
+On Debian 13 or Ubuntu 24.04 and newer, apt installs Wren and keeps it updated:
+
+```bash
+curl -fsSL https://apt.rafaelvieiras.com/setup.sh | sudo sh
+sudo apt install wren
+```
+
+`setup.sh` only adds the signing key and the apt source; it installs no package.
+The same repository serves other developer tools. Wren's `.deb` needs glibc 2.39
+or newer, so on Debian 12 and Ubuntu 22.04 install the `.AppImage` from the
+Releases page instead.
+
+Wren is pre-1.0 and under active development.
 
 ## Build from source
 
