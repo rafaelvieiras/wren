@@ -98,6 +98,8 @@ ProviderConfig:
 
 **Note:** The "embedded" provider kind (`ProviderKind::Embedded`) has since been added alongside `remote_api`. When `kind = Embedded`, `endpoint` is empty, there is no API key, and `model` holds the ID of a locally downloaded model. See the embedded engine reference documentation.
 
+**Credential storage (as shipped):** `ProviderConfig` keeps the field `api_key`, but it is no longer persisted. `JsonSettingsStore` writes the secret to the OS credential store (service `wren`, account `provider:<id>`) and `settings.json` keeps `api_key: null` — the provider id *is* the `credential_ref`. On load the key is put back into memory, so adapters and the UI read the same field as before. Without a reachable credential store the key falls back to `secrets.json` (mode `0600`); the backend in use is logged at startup. See [`SecretStore`](../../crates/wren-adapters/src/secrets.rs).
+
 ## How Each Kind Implements the SAME Port
 
 ```
