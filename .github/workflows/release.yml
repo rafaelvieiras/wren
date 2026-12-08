@@ -14,8 +14,11 @@ env:
   # certificate), so unsigned builds trip each OS's "unrecognized app"
   # gatekeeping. Not a Wren bug — surface the workaround directly in the
   # release notes instead of leaving people stuck on the OS dialog.
+  # The second paragraph only describes 0.3.1 — drop it once that release ships.
   RELEASE_BODY: |
     See the assets below to download and install Wren.
+
+    The program is called `wren` now (it was `wren-desktop`), so `wren` on a terminal or in a script is the way to start it.
 
     > **Debian/Ubuntu:** install through `apt` — `curl -fsSL https://apt.rafaelvieiras.com/setup.sh | sudo sh`, then `sudo apt install wren` (Debian 13+, Ubuntu 24.04+). `apt` handles updates from then on.
     >
