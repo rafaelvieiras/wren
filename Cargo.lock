@@ -7078,6 +7078,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
+name = "wren"
+version = "0.3.0"
+dependencies = [
+ "bytemuck",
+ "gtk",
+ "log",
+ "pollster",
+ "raw-window-handle",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-autostart",
+ "tauri-plugin-global-shortcut",
+ "tauri-plugin-process",
+ "tauri-plugin-updater",
+ "wgpu",
+ "wren-adapters",
+ "wren-core",
+ "wren-embedded",
+]
+
+[[package]]
 name = "wren-adapters"
 version = "0.3.0"
 dependencies = [
@@ -7118,29 +7141,6 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.18",
-]
-
-[[package]]
-name = "wren-desktop"
-version = "0.3.0"
-dependencies = [
- "bytemuck",
- "gtk",
- "log",
- "pollster",
- "raw-window-handle",
- "serde",
- "serde_json",
- "tauri",
- "tauri-build",
- "tauri-plugin-autostart",
- "tauri-plugin-global-shortcut",
- "tauri-plugin-process",
- "tauri-plugin-updater",
- "wgpu",
- "wren-adapters",
- "wren-core",
- "wren-embedded",
 ]
 
 [[package]]

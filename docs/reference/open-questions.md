@@ -86,7 +86,7 @@ The auto-update infrastructure is partially implemented but not yet functional â
    - Signs the update artifacts
    - Publishes `latest.json` and binaries to GitHub Releases
 
-**Distribution split to keep in mind** (recorded in #4): a `.deb` obtained from <https://apt.rafaelvieiras.com> is upgraded by `apt`, and the Tauri updater only installs AppImage on Linux. The two must not both write to `/usr/bin/wren-desktop`.
+**Distribution split to keep in mind** (recorded in #4): a `.deb` obtained from <https://apt.rafaelvieiras.com> is upgraded by `apt`, and the Tauri updater only installs AppImage on Linux. The two must not both write to `/usr/bin/wren`.
 
 ### Credentials (Resolved)
 

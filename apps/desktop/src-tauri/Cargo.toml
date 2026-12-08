@@ -1,12 +1,12 @@
 [package]
-name = "wren-desktop"
+name = "wren"
 description = "Wren desktop app (Tauri v2): composition, tray, global shortcut, on-demand windows."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [lib]
-name = "wren_desktop_lib"
+name = "wren_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]

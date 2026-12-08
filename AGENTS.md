@@ -18,7 +18,7 @@ crates/
   wren-bench       CLI benchmark for transcription quality/latency.
 apps/desktop/
   src/             React + TypeScript settings UI.
-  src-tauri/       Tauri backend (crate `wren-desktop`): tray, global shortcut,
+  src-tauri/       Tauri backend (crate `wren`): tray, global shortcut,
                    native wgpu recording overlay, IPC commands.
 tests/fixtures/    Golden STT samples (PT-BR audio + reference transcripts).
 ```

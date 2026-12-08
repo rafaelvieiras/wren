@@ -6,9 +6,9 @@ fn main() -> std::process::ExitCode {
     // run inference and exit — BEFORE bringing up Tauri (see
     // docs/architecture/embedded-engine.md). In the app's normal flow, returns
     // None and continues.
-    if let Some(code) = wren_desktop_lib::run_worker_if_invoked() {
+    if let Some(code) = wren_lib::run_worker_if_invoked() {
         return code;
     }
-    wren_desktop_lib::run();
+    wren_lib::run();
     std::process::ExitCode::SUCCESS
 }
