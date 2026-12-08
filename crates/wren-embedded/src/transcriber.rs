@@ -33,8 +33,7 @@ pub struct EmbeddedTranscriber {
 
 impl EmbeddedTranscriber {
     pub fn new(model_dir: PathBuf) -> Self {
-        let worker_exe =
-            std::env::current_exe().unwrap_or_else(|_| PathBuf::from("wren-desktop"));
+        let worker_exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("wren"));
         EmbeddedTranscriber { model_dir, worker_exe }
     }
 

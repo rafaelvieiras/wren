@@ -10,9 +10,9 @@ set -euo pipefail
 
 MAX_S0_KB=$((30 * 1024))
 
-pids=$(pgrep -f '[w]ren-desktop' || true)
+pids=$(pgrep -x wren || true)
 if [[ -z "$pids" ]]; then
-  echo "wren-desktop is not running." >&2
+  echo "wren is not running." >&2
   exit 1
 fi
 
