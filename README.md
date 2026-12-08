@@ -87,6 +87,9 @@ The same repository serves other developer tools. Wren's `.deb` needs glibc 2.39
 or newer, so on Debian 12 and Ubuntu 22.04 install the `.AppImage` from the
 Releases page instead.
 
+With the `.deb` installed, start Wren from your application menu or run `wren` —
+it opens in the tray and waits for the shortcut.
+
 Wren is pre-1.0 and under active development.
 
 ## Build from source
