@@ -16,7 +16,7 @@ tauri-build = { version = "2", features = [] }
 wren-core = { path = "../../../crates/wren-core" }
 wren-adapters = { path = "../../../crates/wren-adapters" }
 # Embedded engine — always present: it's just another provider selectable
-# at runtime (docs/architecture/provider-model.md). The ONNX weight only exists in the worker subprocess, which
+# at runtime (docs/architecture/provider-model.md). The engine weight only exists in the worker subprocess, which
 # only runs when dictating with the embedded provider; the resident process never loads it.
 wren-embedded = { path = "../../../crates/wren-embedded", features = ["inference"] }
 serde = { workspace = true }

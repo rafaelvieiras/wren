@@ -7,7 +7,7 @@ description: "Why Wren's embedded engine uses the transcribe-rs multi-engine fra
 
 ## Status
 
-Accepted — finalized 2026-07-11 after validation spike.
+Superseded by [ADR 0007](./0007-transcribe-cpp-streaming-engine.md) (2026-12-20). Accepted 2026-07-11 after validation spike.
 
 ## Context
 

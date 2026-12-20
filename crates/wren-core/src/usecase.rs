@@ -19,11 +19,11 @@ use crate::ports::{
 /// always a shortcut pressed by mistake.
 const MIN_SPEECH_MS: u64 = 300;
 
-/// Bound on the live feed queue (blocks of canonical PCM). Sized so a stream
-/// consumer decoding one chunk (~90 ms) never makes the audio thread drop
-/// blocks at normal cadence, while a wedged consumer cannot grow memory
-/// without bound.
-const LIVE_FEED_QUEUE: usize = 64;
+/// Bound on the live feed queue (blocks of canonical PCM). Generous enough to
+/// absorb a cold worker spawning and loading its model (0.4–0.7 s) while the
+/// capture is already running, while a wedged consumer cannot grow memory
+/// without bound (~a few seconds of 16 kHz mono i16 per 256 blocks).
+const LIVE_FEED_QUEUE: usize = 256;
 
 /// Tap handed to the audio adapter: forwards canonical PCM blocks into the
 /// bounded channel. Runs on the capture thread and NEVER blocks: when the
@@ -53,8 +53,11 @@ struct LiveFeeder {
 }
 
 impl LiveFeeder {
-    fn spawn(stream: Arc<dyn LiveStream>) -> Self {
-        let (tx, rx) = mpsc::sync_channel::<Vec<i16>>(LIVE_FEED_QUEUE);
+    fn spawn(
+        stream: Arc<dyn LiveStream>,
+        rx: mpsc::Receiver<Vec<i16>>,
+        sender: mpsc::SyncSender<Vec<i16>>,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = stop.clone();
         let stream_thread = stream.clone();
@@ -64,17 +67,10 @@ impl LiveFeeder {
             .ok();
         LiveFeeder {
             stream,
-            sender: Some(tx),
+            sender: Some(sender),
             stop,
             handle,
         }
-    }
-
-    fn tap_sender(&self) -> mpsc::SyncSender<Vec<i16>> {
-        self.sender
-            .as_ref()
-            .expect("live feeder keeps its sender until the stop")
-            .clone()
     }
 
     /// At the stop: stops accepting new blocks, feeds whatever is already
@@ -265,43 +261,33 @@ impl DictationService {
     }
 
     fn start_recording(&self, options: &TranscriptionOptions) -> Result<(), PortError> {
-        // Live session when the active adapter can decode while the user
-        // speaks. Opening it is best-effort: any failure falls back to the
-        // batch flow — the live path never blocks dictation.
-        let live = if self.transcriber.capabilities().live {
-            self.transcriber
+        // Capture starts BEFORE the live stream opens: the microphone is on
+        // from the shortcut press. The tap buffers canonical blocks in a
+        // bounded queue while the worker spawns/loads (0.4–0.7 s), so the first
+        // word is not lost; the batch floor still sees the whole clip.
+        if self.transcriber.capabilities().live {
+            let (tx, rx) = mpsc::sync_channel::<Vec<i16>>(LIVE_FEED_QUEUE);
+            let tap: Arc<dyn AudioTap> = Arc::new(ChannelTap(tx.clone()));
+            self.audio.start_with_tap(tap)?;
+            // Opening the live session is best-effort: any failure keeps the
+            // batch flow (the tap's channel is simply dropped).
+            let live = self
+                .transcriber
                 .start_stream(options)
                 .ok()
-                .map(LiveFeeder::spawn)
-        } else {
-            None
-        };
-
-        // Capture starts BEFORE the feedback: the overlay is never on the
-        // audio's critical path (doc 07, latency invariant).
-        let started = match &live {
-            Some(feeder) => self
-                .audio
-                .start_with_tap(Arc::new(ChannelTap(feeder.tap_sender()))),
-            None => self.audio.start(),
-        };
-        if let Err(err) = started {
-            if let Some(mut feeder) = live {
-                feeder.stream.cancel();
-                feeder.finish_feeding();
-            }
-            return Err(err);
-        }
-        // Publish the live session and the Recording state together, under the
-        // state lock, so a late-finishing previous session cannot clear this
-        // one's stream (see `finish`).
-        {
+                .map(|stream| LiveFeeder::spawn(stream, rx, tx));
+            // Publish the live session and the Recording state together, under
+            // the state lock, so a late-finishing previous session cannot clear
+            // this one's stream (see `finish`).
             let mut state = self.state.lock().unwrap();
             if let Some(feeder) = live {
                 *self.live_stream.lock().unwrap() = Some(feeder.stream.clone());
                 *self.live_feeder.lock().unwrap() = Some(feeder);
             }
             *state = SessionState::Recording;
+        } else {
+            self.audio.start()?;
+            *self.state.lock().unwrap() = SessionState::Recording;
         }
         self.feedback.recording_started();
         Ok(())
@@ -446,6 +432,12 @@ impl DictationService {
             latency_ms += tail_ms;
             match finalized {
                 Ok(t) if !t.text.trim().is_empty() => Ok(t),
+                _ if self.epoch.load(Ordering::SeqCst) != my_epoch => {
+                    // Escape cancelled the session while finalize was in
+                    // flight: do not pay a batch fallback for a result that is
+                    // going to be discarded below.
+                    Err(PortError::Other("cancelled".into()))
+                }
                 _ => {
                     let started = self.clock.now_ms();
                     let batch = self
@@ -938,6 +930,7 @@ mod tests {
         start_stream_calls: AtomicUsize,
         outcome: Mutex<FinalizeOutcome>,
         last_stream: Mutex<Option<Arc<FakeLiveStream>>>,
+        start_fails: AtomicBool,
     }
     impl FakeTranscriber {
         fn new(text: &str, fail: bool, live: bool) -> Self {
@@ -949,7 +942,11 @@ mod tests {
                 start_stream_calls: AtomicUsize::new(0),
                 outcome: Mutex::new(FinalizeOutcome::Text(text.into())),
                 last_stream: Mutex::new(None),
+                start_fails: AtomicBool::new(false),
             }
+        }
+        fn set_start_fails(&self) {
+            self.start_fails.store(true, Ordering::SeqCst);
         }
         fn set_outcome(&self, outcome: FinalizeOutcome) {
             *self.outcome.lock().unwrap() = outcome;
@@ -996,6 +993,9 @@ mod tests {
             self.start_stream_calls.fetch_add(1, Ordering::SeqCst);
             if !self.live {
                 return Err(PortError::LiveUnsupported);
+            }
+            if self.start_fails.load(Ordering::SeqCst) {
+                return Err(PortError::Other("worker failed to start".into()));
             }
             let stream = Arc::new(FakeLiveStream::new(self.outcome.lock().unwrap().clone()));
             *self.last_stream.lock().unwrap() = Some(stream.clone());
@@ -1791,5 +1791,77 @@ mod tests {
         let events = h.feedback.events.lock().unwrap();
         assert!(events.iter().any(|e| e == "cancelled"));
         assert!(!events.iter().any(|e| e == "finished"));
+    }
+
+    /// Opening the live session is best-effort and happens AFTER capture is
+    /// already running: a failed open leaves the capture tap installed, the
+    /// recording continues and the stop transcribes in batch.
+    #[test]
+    fn live_open_failure_keeps_capture_running_and_uses_batch() {
+        let h = service_with("batch text", false, VadMode::Passthrough, true);
+        h.transcriber.set_start_fails();
+        let opts = TranscriptionOptions::default();
+
+        assert_eq!(h.svc.toggle(&opts).unwrap(), ToggleOutcome::Started);
+        assert_eq!(h.svc.state(), SessionState::Recording);
+        assert!(h.svc.live_partial().is_none());
+        assert!(
+            h.audio.tap.lock().unwrap().is_some(),
+            "capture must have started with the tap before the live open was attempted"
+        );
+        assert_eq!(h.transcriber.start_stream_calls.load(Ordering::SeqCst), 1);
+
+        assert_eq!(h.svc.toggle(&opts).unwrap(), ToggleOutcome::Finished);
+        assert_eq!(h.transcriber.batch_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(h.sink.delivered.lock().unwrap().as_slice(), ["batch text"]);
+        let records = h.telemetry.records.lock().unwrap();
+        let stages: Vec<Stage> = records[0].stages.iter().map(|s| s.stage).collect();
+        assert_eq!(
+            stages,
+            vec![
+                Stage::CaptureStop,
+                Stage::Vad,
+                Stage::PersistAudio,
+                Stage::Transcribe,
+                Stage::Deliver,
+            ]
+        );
+    }
+
+    /// Escape while the live tail is failing (not just slow): the epoch check
+    /// in the live branch prevents a wasted batch fallback for a discarded
+    /// result.
+    #[test]
+    fn cancel_during_live_finalize_failure_skips_batch_fallback() {
+        let h = service_with("never", false, VadMode::Passthrough, true);
+        h.transcriber.set_outcome(FinalizeOutcome::Fail);
+        let opts = TranscriptionOptions::default();
+
+        h.svc.toggle(&opts).unwrap();
+        let stream = h.transcriber.last_stream();
+        let (enter_tx, enter_rx) = std::sync::mpsc::channel();
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        *stream.gate.lock().unwrap() = Some(gate);
+        *stream.entered.lock().unwrap() = Some(enter_tx);
+
+        let svc = h.svc.clone();
+        let opts_stop = opts.clone();
+        let stop = std::thread::spawn(move || svc.toggle(&opts_stop).unwrap());
+        enter_rx.recv().unwrap();
+        h.svc.cancel();
+        stop.join().unwrap();
+
+        assert_eq!(
+            h.transcriber.batch_calls.load(Ordering::SeqCst),
+            0,
+            "a cancelled session must not pay the batch fallback"
+        );
+        assert!(h.sink.delivered.lock().unwrap().is_empty());
+        let records = h.telemetry.records.lock().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].outcome, SessionOutcome::Cancelled);
+        let stages: Vec<Stage> = records[0].stages.iter().map(|s| s.stage).collect();
+        assert!(stages.contains(&Stage::LiveTail));
+        assert!(!stages.contains(&Stage::Transcribe));
     }
 }

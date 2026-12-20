@@ -131,8 +131,8 @@ ProviderConfig:
  (cloud)                (third-party localhost,       (in-process engine,
   - HTTP to endpoint     same adapter as cloud)        no network)
   - sends_audio_externally=YES  - HTTP to localhost      - sends_audio_externally=NO
-  - requires key         - sends_audio_externally=NO    - whisper.cpp / ONNX
-                         - usually no key               - via local-engine module
+  - requires key         - sends_audio_externally=NO    - transcribe.cpp (ggml)
+                         - usually no key               - disposable warm worker
 ```
 
 Key point: **`RemoteApiTranscriber` and `LocalServerTranscriber` can be the same adapter** (`api_format = openai_audio`), differing only by `endpoint` and `authentication`. This is why a local server **fits in the MVP for free**.

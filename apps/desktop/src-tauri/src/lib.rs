@@ -153,7 +153,11 @@ fn build_embedded_transcriber(
     model_id: &str,
 ) -> Result<Arc<dyn wren_core::Transcriber>, PortError> {
     let dir = wren_embedded::model_dir(&models_cache_root(), model_id);
-    Ok(Arc::new(wren_embedded::EmbeddedTranscriber::new(dir)))
+    let transcriber = wren_embedded::EmbeddedTranscriber::new(dir);
+    // Keep-warm: start loading the worker now so the first shortcut press (and
+    // a live stream's first word) does not wait for the model load.
+    transcriber.warm();
+    Ok(Arc::new(transcriber))
 }
 
 /// On X11, holding the key generates auto-repeat: synthetic Pressed/Released
@@ -648,7 +652,7 @@ fn get_metrics(state: State<AppState>, limit: Option<usize>) -> Vec<SessionMetri
 
 // ── Embedded engine — model management commands ──────────────────────────────
 // The engine is always embedded; it's a runtime-selectable provider (docs/architecture/provider-model.md).
-// The ONNX weight only exists in the worker subprocess, when dictating with the
+// The engine weight only exists in the worker subprocess, when dictating with the
 // embedded provider.
 
 /// Where the embedded engine's models are cached.
@@ -664,6 +668,8 @@ struct ModelInfoDto {
     label: String,
     language: String,
     size_bytes: u64,
+    /// Streaming model (the adapter can serve the live path with it).
+    live: bool,
 }
 
 /// Coarse machine-capability hint for the onboarding wizard's local-model
@@ -706,6 +712,7 @@ fn embedded_catalog() -> Vec<ModelInfoDto> {
             label: m.label,
             language: m.language,
             size_bytes: m.size_bytes,
+            live: m.live,
         })
         .collect()
 }

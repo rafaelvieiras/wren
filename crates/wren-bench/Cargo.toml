@@ -9,6 +9,8 @@ publish = false
 [dependencies]
 wren-core = { path = "../wren-core" }
 wren-adapters = { path = "../wren-adapters" }
+# The embedded engine is benchmarked through the real adapter (worker + IPC).
+wren-embedded = { path = "../wren-embedded", features = ["inference"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 # Same version as wren-adapters — reading the golden set WAVs.

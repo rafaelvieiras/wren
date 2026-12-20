@@ -14,11 +14,15 @@ log = { version = "0.4" }
 dirs = "6.0.0"
 reqwest = { version = "0.13.4", default-features = false, features = ["blocking", "json", "rustls"] }
 sha2 = "0.10"
-# Inference engine — only linked under the `inference` feature (offline edition).
-transcribe-rs = { version = "0.3.11", default-features = false, features = ["onnx"], optional = true }
+base64 = "0.22"
+# Inference engine — only linked under the `inference` feature (the app always
+# enables it; the crate's own tests skip it). `transcribe-cpp` 0.6.0 (ggml)
+# compiles its C++ core from source: the build needs CMake and a C++ toolchain.
+# Default CPU-only build (no Vulkan/CUDA/Metal features): measured fastest
+# default for an average machine, and no native SDK required on any platform.
+transcribe-cpp = { version = "0.6.0", default-features = false, optional = true }
 
 [features]
 default = []
-# Turns on the real inference engine (transcribe-rs/ONNX) in the worker. The
-# cloud edition does NOT enable this feature and does not pay the ONNX weight.
-inference = ["dep:transcribe-rs"]
+# Turns on the real inference engine (transcribe-cpp/ggml) in the worker.
+inference = ["dep:transcribe-cpp"]
