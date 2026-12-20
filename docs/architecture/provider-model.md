@@ -24,9 +24,29 @@ port Transcriber:
     # Metadata for the UI and core to decide what to offer.
     capabilities() -> Capabilities
 
+    # Opens a live session when capabilities().live. Batch-only adapters answer
+    # with a typed "unsupported" (PortError::LiveUnsupported) — never a panic.
+    start_stream(options: TranscriptionOptions) -> Result<LiveStream, TranscriberError>
+
     # Stable identity of the provider (for config, logs, history).
     id() -> ProviderId
+
+port LiveStream:            # one live session; audio is fed while the user speaks
+    feed(samples: [i16])            # canonical 16 kHz mono PCM; no-op after cancel
+    partial() -> Partial            # display-only preview (may be revised)
+    finalize() -> Result<Transcript, TranscriberError>   # the tail only
+    cancel()                        # abort the provider session (Escape too)
+
+Partial:
+    committed           # prefix the adapter promises not to rewrite
+    tentative           # revisable tail
 ```
+
+While recording, the capture tap hands canonical blocks to the stream through a
+bounded channel (the audio thread never blocks). At the stop the core runs
+`finalize()` for the tail; **if it errors or returns empty text, the core
+transcribes the whole clip in batch once** — the batch path is the floor, not an
+alternative reachable only by configuration.
 
 ### Contract Types
 
@@ -51,11 +71,11 @@ Transcript:
     confidence?
     meta                # provider_id, model, latency_ms, estimated_cost?
 
-Capabilities:
-    languages           # supported list (or "auto")
-    streaming           # bool
-    word_timestamps     # bool
-    max_duration?       # provider's limit
+Capabilities:               # shipped: live, sends_audio_externally, requires_credential
+    languages           # supported list (or "auto")   (design-only, not typed yet)
+    live                # bool — adapter can decode live (replaces "streaming")
+    word_timestamps     # bool                         (design-only, not typed yet)
+    max_duration?       # provider's limit             (design-only, not typed yet)
     sends_audio_externally  # bool  ◀── privacy/egress flag
     requires_credential # bool
 
@@ -140,5 +160,10 @@ Every `Transcriber` adapter, regardless of kind, must pass the **same contract s
 3. Cancellation mid-flight → `TranscriberError{kind: cancelled}`.
 4. Network failure/unavailability → `recoverable` error correctly marked.
 5. `capabilities()` coherent with actual behavior (e.g., if it declares `word_timestamps`, it delivers them).
+6. **Live:** `partial()` then `finalize()` for the same audio — partials while the user speaks, finalize returns the tail.
+7. **Live:** `feed` after `cancel` is a no-op (no audio reaches the provider session).
+8. **Live:** `finalize` with no audio is not fatal.
+9. **Live fallback:** a stream that errors or yields empty text makes the core transcribe the whole clip in batch **exactly once**.
+10. **Batch-only adapters:** `capabilities().live == false` ⇒ `start_stream` returns a typed unsupported error (`PortError::LiveUnsupported`), never a panic.
 
 This ensures that switching providers is safe and predictable — the goal of decoupling.

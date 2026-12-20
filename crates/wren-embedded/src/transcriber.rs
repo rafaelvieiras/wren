@@ -15,7 +15,8 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use wren_core::{
-    partial_transcript, AudioClip, PortError, Transcriber, Transcript, TranscriptionOptions,
+    partial_transcript, AudioClip, Capabilities, PortError, Transcriber, Transcript,
+    TranscriptionOptions,
 };
 
 use crate::protocol::{WorkerResult, WORKER_SUBCOMMAND};
@@ -34,7 +35,10 @@ pub struct EmbeddedTranscriber {
 impl EmbeddedTranscriber {
     pub fn new(model_dir: PathBuf) -> Self {
         let worker_exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("wren"));
-        EmbeddedTranscriber { model_dir, worker_exe }
+        EmbeddedTranscriber {
+            model_dir,
+            worker_exe,
+        }
     }
 
     /// Accessors for TRACK A1 (avoids an unused-field warning in the skeleton).
@@ -47,6 +51,17 @@ impl EmbeddedTranscriber {
 }
 
 impl Transcriber for EmbeddedTranscriber {
+    fn capabilities(&self) -> Capabilities {
+        // The disposable worker decodes a whole clip after the stop (issue #23
+        // moves it to a streaming engine); audio never leaves the machine and
+        // no credential is needed.
+        Capabilities {
+            live: false,
+            sends_audio_externally: false,
+            requires_credential: false,
+        }
+    }
+
     fn transcribe(
         &self,
         clip: &AudioClip,
@@ -128,7 +143,12 @@ impl Transcriber for EmbeddedTranscriber {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| self.model_dir.to_string_lossy().into_owned());
 
-        Ok(partial_transcript(result.text, result.language, PROVIDER_ID, &model))
+        Ok(partial_transcript(
+            result.text,
+            result.language,
+            PROVIDER_ID,
+            &model,
+        ))
     }
 }
 
@@ -156,6 +176,25 @@ mod tests {
         assert_eq!(back.language.as_deref(), Some("pt"));
         assert_eq!(back.load_ms, 1200);
         assert_eq!(back.infer_ms, 340);
+    }
+
+    /// The embedded worker is batch-only: `capabilities().live` is false and
+    /// `start_stream` answers with the typed unsupported error (never panics).
+    #[test]
+    fn batch_only_capabilities_and_typed_live_unsupported() {
+        let transcriber = EmbeddedTranscriber {
+            model_dir: PathBuf::from("parakeet-v3-int8"),
+            worker_exe: PathBuf::from("/path/that/does/not/exist/wren-worker-nonexistent"),
+        };
+        let caps = transcriber.capabilities();
+        assert!(!caps.live);
+        assert!(!caps.sends_audio_externally);
+        assert!(!caps.requires_credential);
+        let err = transcriber
+            .start_stream(&TranscriptionOptions::default())
+            .err()
+            .expect("start_stream must fail on a batch-only adapter");
+        assert!(matches!(err, PortError::LiveUnsupported), "got {err:?}");
     }
 
     /// A trivial clip — most IPC tests do not depend on the content.
@@ -268,8 +307,7 @@ mod tests {
         /// Exit 0 but stdout with no JSON line at all ⇒ `PortError::Other`.
         #[test]
         fn stdout_without_json_becomes_porterror() {
-            let worker =
-                write_fake_worker("#!/bin/sh\ncat >/dev/null\necho 'not json'\n");
+            let worker = write_fake_worker("#!/bin/sh\ncat >/dev/null\necho 'not json'\n");
             let err = transcriber(worker.clone())
                 .transcribe(&clip(16), &TranscriptionOptions::default())
                 .unwrap_err();

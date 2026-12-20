@@ -2,21 +2,118 @@
 //! only ports — it does not know whether the Transcriber is Groq, localhost or
 //! embedded.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
 
 use crate::domain::{
-    HistoryEntry, SessionMetrics, SessionOutcome, SessionState, Stage, StageTiming, Transcript,
-    TranscriptionOptions, VadOutcome,
+    HistoryEntry, Partial, SessionMetrics, SessionOutcome, SessionState, Stage, StageTiming,
+    Transcript, TranscriptionOptions, VadOutcome,
 };
 use crate::ports::{
-    AudioSource, Clock, Feedback, HistoryStore, PortError, RecordingStore, Telemetry, TextSink,
-    Transcriber, Vad,
+    AudioSource, AudioTap, Clock, Feedback, HistoryStore, LiveStream, PortError, RecordingStore,
+    Telemetry, TextSink, Transcriber, Vad,
 };
 
 /// Minimum speech to be worth sending (doc 08 §3): below this it is almost
 /// always a shortcut pressed by mistake.
 const MIN_SPEECH_MS: u64 = 300;
+
+/// Bound on the live feed queue (blocks of canonical PCM). Sized so a stream
+/// consumer decoding one chunk (~90 ms) never makes the audio thread drop
+/// blocks at normal cadence, while a wedged consumer cannot grow memory
+/// without bound.
+const LIVE_FEED_QUEUE: usize = 64;
+
+/// Tap handed to the audio adapter: forwards canonical PCM blocks into the
+/// bounded channel. Runs on the capture thread and NEVER blocks: when the
+/// queue is full (consumer far behind or wedged) the block is dropped — the
+/// batch floor at the stop still sees the whole clip.
+struct ChannelTap(mpsc::SyncSender<Vec<i16>>);
+
+impl AudioTap for ChannelTap {
+    fn push(&self, samples: &[i16]) {
+        if samples.is_empty() {
+            return;
+        }
+        // Full or disconnected: drop. Blocking here would stall capture.
+        let _ = self.0.try_send(samples.to_vec());
+    }
+}
+
+/// Feeder of a recording's live session: drains the tap channel into the
+/// stream on its own thread, so `feed()` (which decodes) never runs on the
+/// capture thread. Dropping it stops the thread without waiting (Escape must
+/// return immediately); `finish_feeding` joins at the stop instead.
+struct LiveFeeder {
+    stream: Arc<dyn LiveStream>,
+    sender: Option<mpsc::SyncSender<Vec<i16>>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LiveFeeder {
+    fn spawn(stream: Arc<dyn LiveStream>) -> Self {
+        let (tx, rx) = mpsc::sync_channel::<Vec<i16>>(LIVE_FEED_QUEUE);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let stream_thread = stream.clone();
+        let handle = std::thread::Builder::new()
+            .name("wren-live-feed".into())
+            .spawn(move || feed_loop(rx, stream_thread, stop_thread))
+            .ok();
+        LiveFeeder {
+            stream,
+            sender: Some(tx),
+            stop,
+            handle,
+        }
+    }
+
+    fn tap_sender(&self) -> mpsc::SyncSender<Vec<i16>> {
+        self.sender
+            .as_ref()
+            .expect("live feeder keeps its sender until the stop")
+            .clone()
+    }
+
+    /// At the stop: stops accepting new blocks, feeds whatever is already
+    /// queued and joins the feeder so the stream has all audio up to the stop
+    /// BEFORE `finalize` runs.
+    fn finish_feeding(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.sender.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for LiveFeeder {
+    fn drop(&mut self) {
+        // Detach without waiting; the stop flag ends the loop within one tick.
+        self.stop.store(true, Ordering::SeqCst);
+        self.sender.take();
+    }
+}
+
+fn feed_loop(rx: mpsc::Receiver<Vec<i16>>, stream: Arc<dyn LiveStream>, stop: Arc<AtomicBool>) {
+    loop {
+        match rx.recv_timeout(Duration::from_millis(10)) {
+            Ok(block) => stream.feed(&block),
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if stop.load(Ordering::SeqCst) {
+                    // Drain what is still queued so the tail loses nothing.
+                    while let Ok(block) = rx.try_recv() {
+                        stream.feed(&block);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+}
 
 pub struct DictationService {
     audio: Arc<dyn AudioSource>,
@@ -29,6 +126,12 @@ pub struct DictationService {
     clock: Arc<dyn Clock>,
     telemetry: Arc<dyn Telemetry>,
     state: Mutex<SessionState>,
+    /// Live stream of the current session (when the provider can stream),
+    /// shared with `cancel()` so Escape ends the provider session too, not just
+    /// the local state.
+    live_stream: Mutex<Option<Arc<dyn LiveStream>>>,
+    /// Feeder of the recording's tap (present only while recording live).
+    live_feeder: Mutex<Option<LiveFeeder>>,
     /// The session's epoch. Increments when a cancellation happens during
     /// transcription: the thread hung on the network compares the epoch it
     /// captured when it returns and, if it diverged, discards the result (see
@@ -71,6 +174,8 @@ impl DictationService {
             clock,
             telemetry,
             state: Mutex::new(SessionState::Idle),
+            live_stream: Mutex::new(None),
+            live_feeder: Mutex::new(None),
             epoch: AtomicU64::new(0),
         }
     }
@@ -85,7 +190,7 @@ impl DictationService {
         let current = self.state();
         match current {
             SessionState::Idle => {
-                self.start_recording().inspect_err(|e| {
+                self.start_recording(options).inspect_err(|e| {
                     self.feedback.failed(&e.to_string());
                 })?;
                 Ok(ToggleOutcome::Started)
@@ -125,6 +230,19 @@ impl DictationService {
             }
             previous
         };
+        // End the live provider session in BOTH states: while recording, stop
+        // feeding and cancel; while finalizing (Transcribing), a live socket
+        // must not keep the microphone streaming after the user aborted.
+        if previous != SessionState::Idle {
+            if let Some(mut feeder) = self.live_feeder.lock().unwrap().take() {
+                feeder.stop.store(true, Ordering::SeqCst);
+                feeder.sender.take();
+                feeder.handle.take();
+            }
+            if let Some(stream) = self.live_stream.lock().unwrap().take() {
+                stream.cancel();
+            }
+        }
         match previous {
             SessionState::Recording => {
                 self.audio.abort();
@@ -135,11 +253,56 @@ impl DictationService {
         }
     }
 
-    fn start_recording(&self) -> Result<(), PortError> {
+    /// Latest live preview of the current session (committed prefix + tentative
+    /// tail), when a live stream is open. Display-only; `None` outside a live
+    /// session. Whoever displays it (overlay, incremental typing) decides.
+    pub fn live_partial(&self) -> Option<Partial> {
+        self.live_stream
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| s.partial())
+    }
+
+    fn start_recording(&self, options: &TranscriptionOptions) -> Result<(), PortError> {
+        // Live session when the active adapter can decode while the user
+        // speaks. Opening it is best-effort: any failure falls back to the
+        // batch flow — the live path never blocks dictation.
+        let live = if self.transcriber.capabilities().live {
+            self.transcriber
+                .start_stream(options)
+                .ok()
+                .map(LiveFeeder::spawn)
+        } else {
+            None
+        };
+
         // Capture starts BEFORE the feedback: the overlay is never on the
         // audio's critical path (doc 07, latency invariant).
-        self.audio.start()?;
-        *self.state.lock().unwrap() = SessionState::Recording;
+        let started = match &live {
+            Some(feeder) => self
+                .audio
+                .start_with_tap(Arc::new(ChannelTap(feeder.tap_sender()))),
+            None => self.audio.start(),
+        };
+        if let Err(err) = started {
+            if let Some(mut feeder) = live {
+                feeder.stream.cancel();
+                feeder.finish_feeding();
+            }
+            return Err(err);
+        }
+        // Publish the live session and the Recording state together, under the
+        // state lock, so a late-finishing previous session cannot clear this
+        // one's stream (see `finish`).
+        {
+            let mut state = self.state.lock().unwrap();
+            if let Some(feeder) = live {
+                *self.live_stream.lock().unwrap() = Some(feeder.stream.clone());
+                *self.live_feeder.lock().unwrap() = Some(feeder);
+            }
+            *state = SessionState::Recording;
+        }
         self.feedback.recording_started();
         Ok(())
     }
@@ -175,6 +338,14 @@ impl DictationService {
         let mut state = self.state.lock().unwrap();
         if self.epoch.load(Ordering::SeqCst) == my_epoch {
             *state = SessionState::Idle;
+            // Release our reference to the live stream (`cancel()` already
+            // took it if it ran). Holding the state lock keeps a new session
+            // from publishing its own stream between the Idle reset and here.
+            *self.live_stream.lock().unwrap() = None;
+            // Also release the feeder on early returns (VAD discard, empty
+            // clip): dropping it stops the feed thread — the tap is already
+            // gone after `audio.stop()`.
+            *self.live_feeder.lock().unwrap() = None;
             if let Err(err) = &result {
                 // A provider error does not crash the app: it becomes feedback (doc 02, inv. 7).
                 self.feedback.failed(&err.to_string());
@@ -255,21 +426,58 @@ impl DictationService {
             audio_bytes: Some(sent_bytes),
         });
 
-        // Stage: transcription (the network call — usually dominates the wall-clock).
-        let started = self.clock.now_ms();
-        let result = self.transcriber.transcribe(&clip, options).and_then(|t| {
-            if t.text.trim().is_empty() {
-                Err(PortError::Other("empty transcription".into()))
-            } else {
-                Ok(t)
+        // Stage: the transcription tail. A live session already decoded the
+        // audio while the user spoke: only `finalize` remains at the stop
+        // (`LiveTail`). If the stream errors or yields empty text, the batch
+        // transcribes the whole clip ONCE — the batch path stays the floor,
+        // never an alternative reachable only by configuration.
+        let mut feeder = self.live_feeder.lock().unwrap().take();
+        let mut latency_ms = 0u64;
+        let result = if let Some(feeder) = feeder.as_mut() {
+            let started = self.clock.now_ms();
+            feeder.finish_feeding();
+            let finalized = feeder.stream.finalize();
+            let tail_ms = self.clock.now_ms().saturating_sub(started);
+            stages.push(StageTiming {
+                stage: Stage::LiveTail,
+                duration_ms: tail_ms,
+                audio_bytes: Some(sent_bytes),
+            });
+            latency_ms += tail_ms;
+            match finalized {
+                Ok(t) if !t.text.trim().is_empty() => Ok(t),
+                _ => {
+                    let started = self.clock.now_ms();
+                    let batch = self
+                        .transcriber
+                        .transcribe(&clip, options)
+                        .and_then(non_empty);
+                    let batch_ms = self.clock.now_ms().saturating_sub(started);
+                    stages.push(StageTiming {
+                        stage: Stage::Transcribe,
+                        duration_ms: batch_ms,
+                        audio_bytes: Some(sent_bytes),
+                    });
+                    latency_ms += batch_ms;
+                    batch
+                }
             }
-        });
-        let transcribe_ms = self.clock.now_ms().saturating_sub(started);
-        stages.push(StageTiming {
-            stage: Stage::Transcribe,
-            duration_ms: transcribe_ms,
-            audio_bytes: Some(sent_bytes),
-        });
+        } else {
+            let started = self.clock.now_ms();
+            let batch = self
+                .transcriber
+                .transcribe(&clip, options)
+                .and_then(non_empty);
+            let batch_ms = self.clock.now_ms().saturating_sub(started);
+            stages.push(StageTiming {
+                stage: Stage::Transcribe,
+                duration_ms: batch_ms,
+                audio_bytes: Some(sent_bytes),
+            });
+            latency_ms += batch_ms;
+            batch
+        };
+        drop(feeder);
         rss_peak = max_rss(rss_peak, self.telemetry.sample_rss());
 
         // Cancellation point: if the user aborted (Escape) during the network
@@ -321,8 +529,8 @@ impl DictationService {
             }
         };
 
-        // The transcription span IS the provider's latency (same measurement).
-        transcript.latency_ms = transcribe_ms;
+        // The tail + batch spans ARE the provider's latency (same measurement).
+        transcript.latency_ms = latency_ms;
         transcript.audio_duration_ms = clip.duration_ms;
         transcript.recorded_duration_ms = Some(recorded_duration_ms);
         transcript.created_at_ms = self.clock.now_ms();
@@ -417,13 +625,10 @@ impl DictationService {
         let recorded_ms = entry.recorded_duration_ms.unwrap_or(clip.duration_ms);
 
         let started = self.clock.now_ms();
-        let result = self.transcriber.transcribe(&clip, options).and_then(|t| {
-            if t.text.trim().is_empty() {
-                Err(PortError::Other("empty transcription".into()))
-            } else {
-                Ok(t)
-            }
-        });
+        let result = self
+            .transcriber
+            .transcribe(&clip, options)
+            .and_then(non_empty);
         let transcribe_ms = self.clock.now_ms().saturating_sub(started);
         let rss_peak = max_rss(rss_start, self.telemetry.sample_rss());
         let stages = vec![StageTiming {
@@ -472,6 +677,15 @@ impl DictationService {
     }
 }
 
+/// Rejects an empty transcription as an error (an empty answer is not a result).
+fn non_empty(t: Transcript) -> Result<Transcript, PortError> {
+    if t.text.trim().is_empty() {
+        Err(PortError::Other("empty transcription".into()))
+    } else {
+        Ok(t)
+    }
+}
+
 /// The larger of two RSS samples, tolerating `None` (an OS that does not expose memory).
 fn max_rss(current: Option<u64>, sample: Option<u64>) -> Option<u64> {
     match (current, sample) {
@@ -503,19 +717,33 @@ pub fn partial_transcript(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::{AudioClip, EntryStatus};
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use crate::domain::{AudioClip, Capabilities, EntryStatus, Partial};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
     struct FakeAudio {
         aborted: AtomicBool,
         fail_on_start: bool,
+        /// Tap captured by the live path in `start_with_tap`.
+        tap: Mutex<Option<Arc<dyn AudioTap>>>,
     }
     impl FakeAudio {
         fn new() -> Self {
             FakeAudio {
                 aborted: AtomicBool::new(false),
                 fail_on_start: false,
+                tap: Mutex::new(None),
             }
+        }
+        /// Pushes canonical samples through the tap the capture received —
+        /// what cpal's callback does during a live recording.
+        fn push_tap(&self, samples: &[i16]) {
+            let tap = self
+                .tap
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("start_with_tap did not receive a tap");
+            tap.push(samples);
         }
     }
     impl AudioSource for FakeAudio {
@@ -524,6 +752,10 @@ mod tests {
                 return Err(PortError::AudioUnavailable("no mic".into()));
             }
             Ok(())
+        }
+        fn start_with_tap(&self, tap: Arc<dyn AudioTap>) -> Result<(), PortError> {
+            *self.tap.lock().unwrap() = Some(tap);
+            self.start()
         }
         fn stop(&self) -> Result<AudioClip, PortError> {
             // 24000 samples @ 16 kHz = 1500 ms.
@@ -602,9 +834,133 @@ mod tests {
         }
     }
 
+    /// What `FakeLiveStream::finalize` answers.
+    #[derive(Clone)]
+    enum FinalizeOutcome {
+        Text(String),
+        Empty,
+        Fail,
+    }
+
+    /// A finalize gate: `FakeLiveStream::finalize` blocks until `cancel()` opens it.
+    type FinalizeGate = Arc<(Mutex<bool>, std::sync::Condvar)>;
+
+    struct FakeLiveStream {
+        outcome: Mutex<FinalizeOutcome>,
+        fed_samples: AtomicUsize,
+        /// Set when `feed` is called after `cancel` (the contract says it must
+        /// be a no-op; the fake records the violation instead of feeding).
+        fed_after_cancel: AtomicBool,
+        cancelled: AtomicBool,
+        finalize_calls: AtomicUsize,
+        /// Optional gate: `finalize` blocks until `cancel()` opens it — models
+        /// a provider session hung on the tail while Escape arrives.
+        gate: Mutex<Option<FinalizeGate>>,
+        entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    }
+    impl FakeLiveStream {
+        fn new(outcome: FinalizeOutcome) -> Self {
+            FakeLiveStream {
+                outcome: Mutex::new(outcome),
+                fed_samples: AtomicUsize::new(0),
+                fed_after_cancel: AtomicBool::new(false),
+                cancelled: AtomicBool::new(false),
+                finalize_calls: AtomicUsize::new(0),
+                gate: Mutex::new(None),
+                entered: Mutex::new(None),
+            }
+        }
+    }
+    impl LiveStream for FakeLiveStream {
+        fn feed(&self, samples: &[i16]) {
+            if self.cancelled.load(Ordering::SeqCst) {
+                self.fed_after_cancel.store(true, Ordering::SeqCst);
+                return;
+            }
+            self.fed_samples.fetch_add(samples.len(), Ordering::SeqCst);
+        }
+        fn partial(&self) -> Partial {
+            let n = self.fed_samples.load(Ordering::SeqCst);
+            if n == 0 {
+                Partial::default()
+            } else {
+                Partial {
+                    committed: format!("committed {n}"),
+                    tentative: "tentative".into(),
+                }
+            }
+        }
+        fn finalize(&self) -> Result<Transcript, PortError> {
+            self.finalize_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(tx) = self.entered.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let gate = self.gate.lock().unwrap().clone();
+            if let Some(gate) = &gate {
+                let (lock, cv) = &**gate;
+                let mut open = lock.lock().unwrap();
+                while !*open {
+                    open = cv.wait(open).unwrap();
+                }
+            }
+            if self.cancelled.load(Ordering::SeqCst) {
+                return Err(PortError::Other("stream cancelled".into()));
+            }
+            match self.outcome.lock().unwrap().clone() {
+                FinalizeOutcome::Text(t) => Ok(partial_transcript(
+                    t,
+                    Some("pt".into()),
+                    "fake",
+                    "fake-live",
+                )),
+                FinalizeOutcome::Empty => {
+                    Ok(partial_transcript(String::new(), None, "fake", "fake-live"))
+                }
+                FinalizeOutcome::Fail => Err(PortError::Other("stream failed".into())),
+            }
+        }
+        fn cancel(&self) {
+            self.cancelled.store(true, Ordering::SeqCst);
+            let gate = self.gate.lock().unwrap().clone();
+            if let Some(gate) = &gate {
+                let (lock, cv) = &**gate;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+            }
+        }
+    }
+
     struct FakeTranscriber {
         text: String,
         fail: AtomicBool,
+        live: bool,
+        batch_calls: AtomicUsize,
+        start_stream_calls: AtomicUsize,
+        outcome: Mutex<FinalizeOutcome>,
+        last_stream: Mutex<Option<Arc<FakeLiveStream>>>,
+    }
+    impl FakeTranscriber {
+        fn new(text: &str, fail: bool, live: bool) -> Self {
+            FakeTranscriber {
+                text: text.into(),
+                fail: AtomicBool::new(fail),
+                live,
+                batch_calls: AtomicUsize::new(0),
+                start_stream_calls: AtomicUsize::new(0),
+                outcome: Mutex::new(FinalizeOutcome::Text(text.into())),
+                last_stream: Mutex::new(None),
+            }
+        }
+        fn set_outcome(&self, outcome: FinalizeOutcome) {
+            *self.outcome.lock().unwrap() = outcome;
+        }
+        fn last_stream(&self) -> Arc<FakeLiveStream> {
+            self.last_stream
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("start_stream was not called")
+        }
     }
     impl Transcriber for FakeTranscriber {
         fn transcribe(
@@ -612,6 +968,7 @@ mod tests {
             _clip: &AudioClip,
             _options: &TranscriptionOptions,
         ) -> Result<Transcript, PortError> {
+            self.batch_calls.fetch_add(1, Ordering::SeqCst);
             if self.fail.load(Ordering::SeqCst) {
                 return Err(PortError::ProviderRejected {
                     status: 401,
@@ -625,6 +982,25 @@ mod tests {
                 "fake-1",
             ))
         }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                live: self.live,
+                sends_audio_externally: false,
+                requires_credential: false,
+            }
+        }
+        fn start_stream(
+            &self,
+            _options: &TranscriptionOptions,
+        ) -> Result<Arc<dyn LiveStream>, PortError> {
+            self.start_stream_calls.fetch_add(1, Ordering::SeqCst);
+            if !self.live {
+                return Err(PortError::LiveUnsupported);
+            }
+            let stream = Arc::new(FakeLiveStream::new(self.outcome.lock().unwrap().clone()));
+            *self.last_stream.lock().unwrap() = Some(stream.clone());
+            Ok(stream)
+        }
     }
 
     /// Transcriber that blocks inside `transcribe` until the test releases it —
@@ -637,6 +1013,13 @@ mod tests {
         text: String,
     }
     impl Transcriber for GatedTranscriber {
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                live: false,
+                sends_audio_externally: false,
+                requires_credential: false,
+            }
+        }
         fn transcribe(
             &self,
             _clip: &AudioClip,
@@ -760,6 +1143,7 @@ mod tests {
 
     struct Harness {
         svc: Arc<DictationService>,
+        audio: Arc<FakeAudio>,
         transcriber: Arc<FakeTranscriber>,
         sink: Arc<FakeSink>,
         history: Arc<FakeHistory>,
@@ -773,17 +1157,19 @@ mod tests {
     }
 
     fn service_with_vad(text: &str, fail: bool, vad: VadMode) -> Harness {
-        let transcriber = Arc::new(FakeTranscriber {
-            text: text.into(),
-            fail: AtomicBool::new(fail),
-        });
+        service_with(text, fail, vad, false)
+    }
+
+    fn service_with(text: &str, fail: bool, vad: VadMode, live: bool) -> Harness {
+        let transcriber = Arc::new(FakeTranscriber::new(text, fail, live));
         let sink = Arc::new(FakeSink::default());
         let history = Arc::new(FakeHistory::default());
         let recordings = Arc::new(FakeRecordings::default());
         let feedback = Arc::new(FakeFeedback::default());
         let telemetry = Arc::new(FakeTelemetry::default());
+        let audio = Arc::new(FakeAudio::new());
         let svc = Arc::new(DictationService::new(
-            Arc::new(FakeAudio::new()),
+            audio.clone(),
             Arc::new(FakeVad { mode: vad }),
             transcriber.clone(),
             sink.clone(),
@@ -795,6 +1181,7 @@ mod tests {
         ));
         Harness {
             svc,
+            audio,
             transcriber,
             sink,
             history,
@@ -819,10 +1206,7 @@ mod tests {
                 feedback: feedback.clone(),
                 transcribing_before_vad: transcribing_before_vad.clone(),
             }),
-            Arc::new(FakeTranscriber {
-                text: "hi".into(),
-                fail: AtomicBool::new(false),
-            }),
+            Arc::new(FakeTranscriber::new("hi", false, false)),
             Arc::new(FakeSink::default()),
             Arc::new(FakeHistory::default()),
             Arc::new(FakeRecordings::default()),
@@ -1169,5 +1553,243 @@ mod tests {
             .iter()
             .any(|s| s.stage == Stage::Transcribe));
         assert!(records[0].stages.iter().all(|s| s.stage != Stage::Deliver));
+    }
+
+    /// Polls until `pred` holds or the deadline passes (feeder runs on its own thread).
+    fn wait_until(deadline_ms: u64, pred: impl Fn() -> bool) -> bool {
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_millis(deadline_ms) {
+            if pred() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        pred()
+    }
+
+    // ---- Live contract (issue #22) ----
+
+    /// Live provider: the capture taps into the stream while recording, the
+    /// partial is available during the session, and the stop only pays the
+    /// tail (`LiveTail`) — no batch call, no `Transcribe` stage.
+    #[test]
+    fn live_stream_feeds_while_recording_and_finalizes_at_stop() {
+        let h = service_with("live text", false, VadMode::Passthrough, true);
+        let opts = TranscriptionOptions::default();
+
+        assert_eq!(h.svc.toggle(&opts).unwrap(), ToggleOutcome::Started);
+        let stream = h.transcriber.last_stream();
+
+        // Capture callback pushes canonical PCM; the feeder hands it to the stream.
+        h.audio.push_tap(&[5i16; 160]);
+        assert!(
+            wait_until(2000, || stream.fed_samples.load(Ordering::SeqCst) >= 160),
+            "the live stream must receive the captured blocks while recording"
+        );
+        let partial = h.svc.live_partial().expect("live partial while recording");
+        assert_eq!(partial.committed, "committed 160");
+        assert_eq!(partial.tentative, "tentative");
+
+        assert_eq!(h.svc.toggle(&opts).unwrap(), ToggleOutcome::Finished);
+        assert_eq!(h.svc.state(), SessionState::Idle);
+
+        assert_eq!(h.sink.delivered.lock().unwrap().as_slice(), ["live text"]);
+        assert_eq!(h.transcriber.batch_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(stream.finalize_calls.load(Ordering::SeqCst), 1);
+        assert!(h.svc.live_partial().is_none(), "stream released at the end");
+
+        let saved = h.history.saved.lock().unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].text, "live text");
+        // History latency = the tail only (one FakeClock tick), not the batch call.
+        assert_eq!(saved[0].latency_ms, 100);
+        assert_eq!(saved[0].audio_duration_ms, 1500);
+
+        let records = h.telemetry.records.lock().unwrap();
+        assert_eq!(records.len(), 1);
+        let stages: Vec<Stage> = records[0].stages.iter().map(|s| s.stage).collect();
+        assert_eq!(
+            stages,
+            vec![
+                Stage::CaptureStop,
+                Stage::Vad,
+                Stage::PersistAudio,
+                Stage::LiveTail,
+                Stage::Deliver,
+            ]
+        );
+        assert!(records[0].stages.iter().all(|s| s.duration_ms == 100));
+        assert_eq!(records[0].outcome, SessionOutcome::Delivered);
+    }
+
+    /// `finalize` with no audio fed is not fatal: the stop right after the
+    /// start still goes through the live path and delivers.
+    #[test]
+    fn live_stream_with_no_audio_finalizes_without_fatal() {
+        let h = service_with("instant", false, VadMode::Passthrough, true);
+        let opts = TranscriptionOptions::default();
+
+        h.svc.toggle(&opts).unwrap();
+        assert_eq!(h.svc.toggle(&opts).unwrap(), ToggleOutcome::Finished);
+
+        let stream = h.transcriber.last_stream();
+        assert_eq!(stream.finalize_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(h.transcriber.batch_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(h.sink.delivered.lock().unwrap().as_slice(), ["instant"]);
+    }
+
+    /// A stream that yields empty text or errors falls back to the batch path
+    /// EXACTLY once — the batch is the floor, not an alternative reachable
+    /// only by configuration.
+    #[test]
+    fn stream_empty_or_failure_falls_back_to_batch_once() {
+        for outcome in [FinalizeOutcome::Empty, FinalizeOutcome::Fail] {
+            let h = service_with("batch text", false, VadMode::Passthrough, true);
+            h.transcriber.set_outcome(outcome);
+            let opts = TranscriptionOptions::default();
+
+            h.svc.toggle(&opts).unwrap();
+            assert_eq!(h.svc.toggle(&opts).unwrap(), ToggleOutcome::Finished);
+
+            let stream = h.transcriber.last_stream();
+            assert_eq!(stream.finalize_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                h.transcriber.batch_calls.load(Ordering::SeqCst),
+                1,
+                "batch fallback must run exactly once"
+            );
+            assert_eq!(h.sink.delivered.lock().unwrap().as_slice(), ["batch text"]);
+
+            let records = h.telemetry.records.lock().unwrap();
+            let stages: Vec<Stage> = records[0].stages.iter().map(|s| s.stage).collect();
+            assert_eq!(
+                stages,
+                vec![
+                    Stage::CaptureStop,
+                    Stage::Vad,
+                    Stage::PersistAudio,
+                    Stage::LiveTail,
+                    Stage::Transcribe,
+                    Stage::Deliver,
+                ]
+            );
+            // Latency = tail tick + batch tick.
+            let saved = h.history.saved.lock().unwrap();
+            assert_eq!(saved[0].latency_ms, 200);
+        }
+    }
+
+    /// Batch-only provider (`capabilities().live == false`): `start_stream` is
+    /// never called and the flow is exactly the batch one.
+    #[test]
+    fn batch_only_provider_never_opens_a_stream() {
+        let h = service_with("batch text", false, VadMode::Passthrough, false);
+        let opts = TranscriptionOptions::default();
+
+        h.svc.toggle(&opts).unwrap();
+        assert!(h.svc.live_partial().is_none());
+        assert_eq!(h.svc.toggle(&opts).unwrap(), ToggleOutcome::Finished);
+
+        assert_eq!(h.transcriber.start_stream_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(h.transcriber.batch_calls.load(Ordering::SeqCst), 1);
+        let records = h.telemetry.records.lock().unwrap();
+        let stages: Vec<Stage> = records[0].stages.iter().map(|s| s.stage).collect();
+        assert_eq!(
+            stages,
+            vec![
+                Stage::CaptureStop,
+                Stage::Vad,
+                Stage::PersistAudio,
+                Stage::Transcribe,
+                Stage::Deliver,
+            ]
+        );
+    }
+
+    /// `start_stream` is guaranteed typed-unsupported on a non-live adapter.
+    #[test]
+    fn non_live_adapter_start_stream_is_typed_unsupported() {
+        let transcriber = FakeTranscriber::new("x", false, false);
+        let err = transcriber
+            .start_stream(&TranscriptionOptions::default())
+            .err()
+            .expect("must be Err");
+        assert!(matches!(err, PortError::LiveUnsupported));
+    }
+
+    /// Escape during recording must end the live provider session (not just
+    /// drop local state) and the stream must not receive more audio afterward.
+    #[test]
+    fn cancel_while_recording_cancels_live_stream_and_stops_feeding() {
+        let h = service_with("never", false, VadMode::Passthrough, true);
+        let opts = TranscriptionOptions::default();
+
+        h.svc.toggle(&opts).unwrap();
+        let stream = h.transcriber.last_stream();
+        h.svc.cancel();
+
+        assert_eq!(h.svc.state(), SessionState::Idle);
+        assert!(
+            stream.cancelled.load(Ordering::SeqCst),
+            "provider session ended"
+        );
+        assert!(h.audio.aborted.load(Ordering::SeqCst));
+        assert!(h.svc.live_partial().is_none());
+        assert_eq!(
+            h.feedback.events.lock().unwrap().last().unwrap(),
+            "cancelled"
+        );
+
+        // Audio arriving through the stale tap after the cancel never reaches
+        // the stream (the contract: feed after cancel is a no-op).
+        let before = stream.fed_samples.load(Ordering::SeqCst);
+        h.audio.push_tap(&[1i16; 32]);
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(stream.fed_samples.load(Ordering::SeqCst), before);
+        assert!(h.sink.delivered.lock().unwrap().is_empty());
+    }
+
+    /// Escape while the live tail is being finalized: the provider session is
+    /// cancelled through the stream (unblocking a hung finalize), the session
+    /// returns to Idle immediately and the late tail is discarded.
+    #[test]
+    fn cancel_during_live_finalize_cancels_stream_and_discards_tail() {
+        let h = service_with("never", false, VadMode::Passthrough, true);
+        let opts = TranscriptionOptions::default();
+
+        h.svc.toggle(&opts).unwrap();
+        let stream = h.transcriber.last_stream();
+        let (enter_tx, enter_rx) = std::sync::mpsc::channel();
+        let gate: FinalizeGate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        *stream.gate.lock().unwrap() = Some(gate);
+        *stream.entered.lock().unwrap() = Some(enter_tx);
+
+        let svc = h.svc.clone();
+        let opts_stop = opts.clone();
+        let stop = std::thread::spawn(move || svc.toggle(&opts_stop).unwrap());
+
+        enter_rx.recv().unwrap();
+        assert_eq!(h.svc.state(), SessionState::Transcribing);
+        h.svc.cancel();
+        assert_eq!(
+            h.svc.state(),
+            SessionState::Idle,
+            "cancel must return to Idle immediately"
+        );
+        assert!(
+            stream.cancelled.load(Ordering::SeqCst),
+            "provider session ended"
+        );
+
+        stop.join().unwrap();
+        assert!(h.sink.delivered.lock().unwrap().is_empty());
+        assert_eq!(stream.finalize_calls.load(Ordering::SeqCst), 1);
+
+        let records = h.telemetry.records.lock().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].outcome, SessionOutcome::Cancelled);
+        let events = h.feedback.events.lock().unwrap();
+        assert!(events.iter().any(|e| e == "cancelled"));
+        assert!(!events.iter().any(|e| e == "finished"));
     }
 }

@@ -54,6 +54,30 @@ pub struct Transcript {
     pub recorded_duration_ms: Option<u64>,
 }
 
+/// What a `Transcriber` adapter can do — checked by the core and the UI
+/// before offering live transcription. Mirrors `docs/architecture/provider-model.md`
+/// (`live` replaces the `streaming` flag the document used to list without a
+/// type behind it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Capabilities {
+    /// True when the adapter can decode while the user speaks
+    /// (`Transcriber::start_stream`).
+    pub live: bool,
+    /// Audio leaves the machine (doc 02, invariant 4).
+    pub sends_audio_externally: bool,
+    /// The adapter needs a credential to work (a remote endpoint does; a
+    /// loopback server and the embedded engine generally do not).
+    pub requires_credential: bool,
+}
+
+/// A live transcription preview — display-only: the `tentative` tail may be
+/// revised, while `committed` is the prefix the adapter promises not to rewrite.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Partial {
+    pub committed: String,
+    pub tentative: String,
+}
+
 /// A stage of the dictation pipeline, for performance telemetry (100% local
 /// diagnostics — never leaves the machine). The variants follow the real order
 /// of the flow in `usecase::transcribe_and_deliver`.
@@ -67,7 +91,12 @@ pub enum Stage {
     /// `recordings.save()` — writes the WAV as a safety net before the network.
     PersistAudio,
     /// `transcriber.transcribe()` — the call to the provider (usually dominates).
+    /// Absent on a live session that finalized cleanly (decoding ran during
+    /// capture) and present on the batch floor that follows a failed/empty stream.
     Transcribe,
+    /// `LiveStream::finalize()` — what the user waits after the stop when the
+    /// transcription ran live (`live_tail_ms`).
+    LiveTail,
     /// `sink.deliver()` — paste/type into the focused app.
     Deliver,
 }

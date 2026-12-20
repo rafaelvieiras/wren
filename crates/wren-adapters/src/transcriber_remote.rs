@@ -7,8 +7,8 @@ use std::time::Duration;
 use reqwest::blocking::multipart::{Form, Part};
 use reqwest::blocking::Client;
 use wren_core::{
-    partial_transcript, AudioClip, PortError, ProviderConfig, Transcriber, Transcript,
-    TranscriptionOptions,
+    partial_transcript, AudioClip, Capabilities, PortError, ProviderConfig, Transcriber,
+    Transcript, TranscriptionOptions,
 };
 
 /// Wait between the 1st and 2nd attempt — short enough that the user does not
@@ -44,7 +44,10 @@ impl RemoteApiTranscriber {
     }
 
     fn endpoint(&self) -> String {
-        format!("{}/audio/transcriptions", self.config.base_url.trim_end_matches('/'))
+        format!(
+            "{}/audio/transcriptions",
+            self.config.base_url.trim_end_matches('/')
+        )
     }
 
     /// One complete attempt: builds the form (the multipart is not reusable, so
@@ -186,6 +189,17 @@ fn is_transient(error: &PortError) -> bool {
 }
 
 impl Transcriber for RemoteApiTranscriber {
+    fn capabilities(&self) -> Capabilities {
+        // OpenAI-compatible batch endpoint (`/audio/transcriptions`): no live
+        // path. A remote endpoint is the credential-bearing case; a loopback
+        // server (`sends_audio_externally = false`) usually needs none.
+        Capabilities {
+            live: false,
+            sends_audio_externally: self.config.sends_audio_externally,
+            requires_credential: self.config.sends_audio_externally,
+        }
+    }
+
     fn transcribe(
         &self,
         clip: &AudioClip,
@@ -213,6 +227,7 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::mpsc;
+    use wren_core::ProviderKind;
 
     /// One-note HTTP server: answers each connection with the status from the
     /// list (in order) and sends the raw request captured through the channel.
@@ -232,9 +247,7 @@ mod tests {
                         break;
                     }
                     raw.extend_from_slice(&buf[..n]);
-                    let Some(headers_end) =
-                        raw.windows(4).position(|w| w == b"\r\n\r\n")
-                    else {
+                    let Some(headers_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
                         continue;
                     };
                     let headers = String::from_utf8_lossy(&raw[..headers_end]);
@@ -255,8 +268,7 @@ mod tests {
                 // The 200 response depends on the route: `/models` returns a
                 // catalog (whisper + LLMs, to exercise the filter); the rest, the
                 // usual transcription.
-                let is_models = contains(&raw, b"GET /v1/models")
-                    || contains(&raw, b"GET /models");
+                let is_models = contains(&raw, b"GET /v1/models") || contains(&raw, b"GET /models");
                 let (line, body) = match status {
                     200 if is_models => (
                         "200 OK",
@@ -292,7 +304,11 @@ mod tests {
     }
 
     fn clip() -> AudioClip {
-        AudioClip { samples: vec![0i16; 8_000], sample_rate: 16_000, duration_ms: 500 }
+        AudioClip {
+            samples: vec![0i16; 8_000],
+            sample_rate: 16_000,
+            duration_ms: 500,
+        }
     }
 
     fn contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -303,8 +319,10 @@ mod tests {
     fn upload_is_flac_with_temperature_zero_and_language() {
         let (base_url, rx) = mock_server(vec![200]);
         let transcriber = RemoteApiTranscriber::new(provider(base_url)).unwrap();
-        let options =
-            TranscriptionOptions { language: Some("pt".into()), prompt: None };
+        let options = TranscriptionOptions {
+            language: Some("pt".into()),
+            prompt: None,
+        };
 
         let out = transcriber.transcribe(&clip(), &options).unwrap();
         assert_eq!(out.text, "hello from mock");
@@ -340,7 +358,10 @@ mod tests {
         let err = transcriber
             .transcribe(&clip(), &TranscriptionOptions::default())
             .unwrap_err();
-        assert!(matches!(err, PortError::ProviderRejected { status: 401, .. }));
+        assert!(matches!(
+            err,
+            PortError::ProviderRejected { status: 401, .. }
+        ));
         assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok());
         // No second attempt: the channel stays empty.
         assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
@@ -366,6 +387,54 @@ mod tests {
     fn list_models_error_status_becomes_provider_rejected() {
         let (base_url, _rx) = mock_server(vec![401]);
         let err = list_models(&base_url, None).unwrap_err();
-        assert!(matches!(err, PortError::ProviderRejected { status: 401, .. }));
+        assert!(matches!(
+            err,
+            PortError::ProviderRejected { status: 401, .. }
+        ));
+    }
+
+    /// The OpenAI-compatible batch adapter declares itself batch-only, reports
+    /// egress/credential capabilities from its config, and answers
+    /// `start_stream` with the typed unsupported error (never a panic).
+    #[test]
+    fn remote_api_is_batch_only_and_returns_typed_live_unsupported() {
+        let provider = ProviderConfig {
+            id: "groq".into(),
+            label: "Groq Whisper".into(),
+            kind: ProviderKind::RemoteApi,
+            base_url: "https://api.groq.com/openai/v1".into(),
+            api_key: Some("k".into()),
+            model: "whisper-large-v3-turbo".into(),
+            sends_audio_externally: true,
+        };
+        let transcriber = RemoteApiTranscriber::new(provider).unwrap();
+        let caps = transcriber.capabilities();
+        assert!(!caps.live);
+        assert!(caps.sends_audio_externally);
+        assert!(caps.requires_credential);
+        let err = transcriber
+            .start_stream(&TranscriptionOptions::default())
+            .err()
+            .expect("batch adapter must reject start_stream");
+        assert!(matches!(err, PortError::LiveUnsupported), "got {err:?}");
+    }
+
+    /// A loopback server declares no egress and no credential requirement.
+    #[test]
+    fn local_server_capabilities_do_not_claim_egress_or_credential() {
+        let provider = ProviderConfig {
+            id: "local-server".into(),
+            label: "Local server".into(),
+            kind: ProviderKind::RemoteApi,
+            base_url: "http://localhost:8555/v1".into(),
+            api_key: None,
+            model: "whisper-1".into(),
+            sends_audio_externally: false,
+        };
+        let transcriber = RemoteApiTranscriber::new(provider).unwrap();
+        let caps = transcriber.capabilities();
+        assert!(!caps.live);
+        assert!(!caps.sends_audio_externally);
+        assert!(!caps.requires_credential);
     }
 }

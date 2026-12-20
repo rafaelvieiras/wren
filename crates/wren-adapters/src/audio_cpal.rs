@@ -9,7 +9,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use wren_core::{AudioClip, AudioSource, PortError};
+use wren_core::{AudioClip, AudioSource, AudioTap, PortError};
+
+use crate::preprocess::LiveNormalizer;
 
 /// Level callback (RMS in [0,1]) — feeds the bubble animation.
 pub type LevelCallback = Arc<dyn Fn(f32) + Send + Sync>;
@@ -54,7 +56,11 @@ pub struct CpalAudioSource {
 
 impl CpalAudioSource {
     pub fn new(on_level: LevelCallback, device_name: Option<String>) -> Self {
-        CpalAudioSource { on_level, device_name, active: Mutex::new(None) }
+        CpalAudioSource {
+            on_level,
+            device_name,
+            active: Mutex::new(None),
+        }
     }
 
     fn finish(&self) -> Result<Option<RecordedAudio>, PortError> {
@@ -86,8 +92,8 @@ impl CpalAudioSource {
     }
 }
 
-impl AudioSource for CpalAudioSource {
-    fn start(&self) -> Result<(), PortError> {
+impl CpalAudioSource {
+    fn start_inner(&self, tap: Option<Arc<dyn AudioTap>>) -> Result<(), PortError> {
         let mut active = self.active.lock().unwrap();
         if active.is_some() {
             return Err(PortError::Other("recording already in progress".into()));
@@ -100,8 +106,9 @@ impl AudioSource for CpalAudioSource {
         let on_level = self.on_level.clone();
         let device_name = self.device_name.clone();
 
-        let handle =
-            std::thread::spawn(move || record_thread(stop_rx, ready_tx, on_level, device_name));
+        let handle = std::thread::spawn(move || {
+            record_thread(stop_rx, ready_tx, on_level, device_name, tap)
+        });
 
         ready_rx
             .recv()
@@ -109,6 +116,16 @@ impl AudioSource for CpalAudioSource {
 
         *active = Some(ActiveRecording { stop_tx, handle });
         Ok(())
+    }
+}
+
+impl AudioSource for CpalAudioSource {
+    fn start(&self) -> Result<(), PortError> {
+        self.start_inner(None)
+    }
+
+    fn start_with_tap(&self, tap: Arc<dyn AudioTap>) -> Result<(), PortError> {
+        self.start_inner(Some(tap))
     }
 
     fn stop(&self) -> Result<AudioClip, PortError> {
@@ -125,7 +142,11 @@ impl AudioSource for CpalAudioSource {
         );
         let duration_ms = samples.len() as u64 * 1000 / sample_rate.max(1) as u64;
 
-        Ok(AudioClip { samples, sample_rate, duration_ms })
+        Ok(AudioClip {
+            samples,
+            sample_rate,
+            duration_ms,
+        })
     }
 
     fn abort(&self) {
@@ -138,6 +159,7 @@ fn record_thread(
     ready_tx: mpsc::Sender<Result<(), PortError>>,
     on_level: LevelCallback,
     device_name: Option<String>,
+    tap: Option<Arc<dyn AudioTap>>,
 ) -> Result<RecordedAudio, PortError> {
     let host = cpal::default_host();
     // Resolve the microphone: if the user chose a name, look it up among the
@@ -174,7 +196,7 @@ fn record_thread(
     let channels = config.channels();
     let samples: Arc<Mutex<Vec<i16>>> = Arc::new(Mutex::new(Vec::new()));
 
-    let stream_result = build_stream(&device, &config, samples.clone(), on_level);
+    let stream_result = build_stream(&device, &config, samples.clone(), on_level, tap);
     let stream = match stream_result {
         Ok(s) => s,
         Err(e) => {
@@ -195,7 +217,11 @@ fn record_thread(
     drop(stream);
 
     let samples = std::mem::take(&mut *samples.lock().unwrap());
-    Ok(RecordedAudio { samples, sample_rate, channels })
+    Ok(RecordedAudio {
+        samples,
+        sample_rate,
+        channels,
+    })
 }
 
 fn build_stream(
@@ -203,41 +229,71 @@ fn build_stream(
     config: &cpal::SupportedStreamConfig,
     samples: Arc<Mutex<Vec<i16>>>,
     on_level: LevelCallback,
+    tap: Option<Arc<dyn AudioTap>>,
 ) -> Result<cpal::Stream, Box<dyn std::error::Error>> {
     let err_fn = |e| log::error!(target: "wren::audio", "audio stream error: {e}");
     let stream_config: cpal::StreamConfig = config.config();
+    let sample_rate = config.sample_rate();
+    let channels = config.channels();
 
     let stream = match config.sample_format() {
         cpal::SampleFormat::F32 => device.build_input_stream(
             stream_config.clone(),
-            move |data: &[f32], _| {
-                let mut sum = 0.0f32;
-                let mut buffer = samples.lock().unwrap();
-                for &sample in data {
-                    sum += sample * sample;
-                    let clamped = (sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-                    buffer.push(clamped);
+            {
+                // Live tap state: canonicalizes each callback block for the
+                // stream while the raw samples still accumulate for `stop()`.
+                let mut normalizer = LiveNormalizer::new(sample_rate, channels);
+                let mut canonical: Vec<i16> = Vec::new();
+                let mut block: Vec<i16> = Vec::new();
+                move |data: &[f32], _| {
+                    let mut sum = 0.0f32;
+                    let mut buffer = samples.lock().unwrap();
+                    block.clear();
+                    for &sample in data {
+                        sum += sample * sample;
+                        let clamped = (sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+                        buffer.push(clamped);
+                        block.push(clamped);
+                    }
+                    drop(buffer);
+                    if let Some(tap) = &tap {
+                        canonical.clear();
+                        normalizer.push_interleaved(&block, &mut canonical);
+                        if !canonical.is_empty() {
+                            tap.push(&canonical);
+                        }
+                    }
+                    let rms = (sum / data.len().max(1) as f32).sqrt();
+                    on_level(rms.min(1.0));
                 }
-                drop(buffer);
-                let rms = (sum / data.len().max(1) as f32).sqrt();
-                on_level(rms.min(1.0));
             },
             err_fn,
             None,
         )?,
         cpal::SampleFormat::I16 => device.build_input_stream(
             stream_config,
-            move |data: &[i16], _| {
-                let mut sum = 0.0f32;
-                let mut buffer = samples.lock().unwrap();
-                for &sample in data {
-                    let normalized = sample as f32 / i16::MAX as f32;
-                    sum += normalized * normalized;
-                    buffer.push(sample);
+            {
+                let mut normalizer = LiveNormalizer::new(sample_rate, channels);
+                let mut canonical: Vec<i16> = Vec::new();
+                move |data: &[i16], _| {
+                    let mut sum = 0.0f32;
+                    let mut buffer = samples.lock().unwrap();
+                    for &sample in data {
+                        let normalized = sample as f32 / i16::MAX as f32;
+                        sum += normalized * normalized;
+                        buffer.push(sample);
+                    }
+                    drop(buffer);
+                    if let Some(tap) = &tap {
+                        canonical.clear();
+                        normalizer.push_interleaved(data, &mut canonical);
+                        if !canonical.is_empty() {
+                            tap.push(&canonical);
+                        }
+                    }
+                    let rms = (sum / data.len().max(1) as f32).sqrt();
+                    on_level(rms.min(1.0));
                 }
-                drop(buffer);
-                let rms = (sum / data.len().max(1) as f32).sqrt();
-                on_level(rms.min(1.0));
             },
             err_fn,
             None,

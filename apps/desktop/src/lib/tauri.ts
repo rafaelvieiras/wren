@@ -72,6 +72,7 @@ export type StageName =
   | "vad"
   | "persist_audio"
   | "transcribe"
+  | "live_tail"
   | "deliver";
 
 /** Duration of a pipeline stage (mirrors `StageTiming`). */
