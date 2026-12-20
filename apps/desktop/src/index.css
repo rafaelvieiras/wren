@@ -52,6 +52,7 @@
   --stage-vad: #5fbf7f;
   --stage-persist: #e0b23f;
   --stage-transcribe: #e07a3f;
+  --stage-live-tail: #3fa9a0;
   --stage-deliver: #a86cc9;
 
   --radius: 0.625rem; /* 10px = card (md) */
@@ -96,6 +97,7 @@
   --color-stage-vad: var(--stage-vad);
   --color-stage-persist: var(--stage-persist);
   --color-stage-transcribe: var(--stage-transcribe);
+  --color-stage-live-tail: var(--stage-live-tail);
   --color-stage-deliver: var(--stage-deliver);
 
   --radius-sm: calc(var(--radius) - 4px); /* 6px — inputs/buttons/badges */

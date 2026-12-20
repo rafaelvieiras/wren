@@ -22,6 +22,7 @@
   "stage.vad": "VAD",
   "stage.persist_audio": "Save audio",
   "stage.transcribe": "Transcription",
+  "stage.live_tail": "Live tail",
   "stage.deliver": "Delivery",
   "outcome.delivered": "Delivered",
   "outcome.discarded_no_speech": "No speech",

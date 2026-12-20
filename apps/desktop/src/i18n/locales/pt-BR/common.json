@@ -22,6 +22,7 @@
   "stage.vad": "VAD",
   "stage.persist_audio": "Gravar áudio",
   "stage.transcribe": "Transcrição",
+  "stage.live_tail": "Finalização ao vivo",
   "stage.deliver": "Entrega",
   "outcome.delivered": "Entregue",
   "outcome.discarded_no_speech": "Sem fala",

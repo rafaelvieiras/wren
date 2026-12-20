@@ -2,8 +2,11 @@
 //! Synchronous traits — concurrency is the composition layer's responsibility
 //! (the app runs the use case on its own thread).
 
+use std::sync::Arc;
+
 use crate::domain::{
-    AudioClip, HistoryEntry, SessionMetrics, Settings, Transcript, TranscriptionOptions, VadOutcome,
+    AudioClip, Capabilities, HistoryEntry, Partial, SessionMetrics, Settings, Transcript,
+    TranscriptionOptions, VadOutcome,
 };
 use thiserror::Error;
 
@@ -19,23 +22,70 @@ pub enum PortError {
     DeliveryFailed(String),
     #[error("persistence failure: {0}")]
     Storage(String),
+    /// The active adapter cannot decode live (`Capabilities::live == false`).
+    /// Returned by `Transcriber::start_stream` — typed, never a panic.
+    #[error("the active provider does not support live transcription")]
+    LiveUnsupported,
     #[error("{0}")]
     Other(String),
 }
 
 /// The project's central port (doc 03): audio → transcription.
-/// Cloud, local server and (future) embedded all implement THIS contract.
+/// Cloud, local server and embedded all implement THIS contract.
 pub trait Transcriber: Send + Sync {
     fn transcribe(
         &self,
         clip: &AudioClip,
         options: &TranscriptionOptions,
     ) -> Result<Transcript, PortError>;
+
+    /// What this adapter can do. The core checks `live` before opening a live
+    /// session; the UI shows a live capability from the same source.
+    fn capabilities(&self) -> Capabilities;
+
+    /// Opens a live session (audio in while the user speaks; only the tail
+    /// remains at the stop). Adapters without live support return
+    /// `PortError::LiveUnsupported` — the default below, never a panic.
+    fn start_stream(
+        &self,
+        _options: &TranscriptionOptions,
+    ) -> Result<Arc<dyn LiveStream>, PortError> {
+        Err(PortError::LiveUnsupported)
+    }
+}
+
+/// One live transcription session. Methods may be called from different
+/// threads (`feed` from the capture consumer, `cancel` from the shortcut
+/// handler); implementations synchronize internally.
+pub trait LiveStream: Send + Sync {
+    /// Canonical PCM (i16, 16 kHz mono — the same form as `AudioClip`). Must
+    /// be a no-op after `cancel`.
+    fn feed(&self, samples: &[i16]);
+    /// Latest preview (display-only): committed prefix + revisable tentative.
+    fn partial(&self) -> Partial;
+    /// Ends the session and returns the transcript for the tail; the batch
+    /// path stays the floor when this errors or comes back empty.
+    fn finalize(&self) -> Result<Transcript, PortError>;
+    /// Aborts the provider session and releases its resources (Escape must end
+    /// the provider session too, not just discard the result). Safe to call
+    /// from another thread and more than once.
+    fn cancel(&self);
+}
+
+/// Tap for the live path: receives canonical PCM blocks (i16, 16 kHz mono)
+/// from the capture as they arrive. Called on the audio thread — an
+/// implementation MUST NOT block.
+pub trait AudioTap: Send + Sync {
+    fn push(&self, samples: &[i16]);
 }
 
 /// Audio capture from the microphone.
 pub trait AudioSource: Send + Sync {
     fn start(&self) -> Result<(), PortError>;
+    /// Like `start`, and hands every canonical block (16 kHz mono) to `tap` as
+    /// it is captured (the live path). `tap` runs on the audio thread and must
+    /// not block.
+    fn start_with_tap(&self, tap: Arc<dyn AudioTap>) -> Result<(), PortError>;
     fn stop(&self) -> Result<AudioClip, PortError>;
     /// Discards the ongoing capture without producing a clip.
     fn abort(&self);

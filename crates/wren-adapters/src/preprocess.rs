@@ -79,7 +79,107 @@ fn resample_to_16k(mono: &[i16], in_rate: u32) -> Vec<i16> {
     };
     out.truncate(written);
 
-    out.iter().map(|&s| (s.clamp(-1.0, 1.0) * 32767.0) as i16).collect()
+    out.iter()
+        .map(|&s| (s.clamp(-1.0, 1.0) * 32767.0) as i16)
+        .collect()
+}
+
+/// Linear-interpolation resampler for the live tap (mono, 1 channel).
+/// Stateful across arbitrary block sizes; trades the FFT's anti-alias quality
+/// for zero-latency incremental output while the user speaks (`normalize`
+/// stays the batch path).
+struct LinearResampler {
+    /// Input samples per output sample (`in_rate / TARGET_RATE`).
+    step: f64,
+    /// Fractional position of the next output sample in `buf`.
+    pos: f64,
+    buf: Vec<f32>,
+}
+
+impl LinearResampler {
+    fn push(&mut self, input: &[i16], out: &mut Vec<i16>) {
+        self.buf.extend(input.iter().map(|&s| s as f32));
+        loop {
+            let i = self.pos.floor() as usize;
+            if i + 1 >= self.buf.len() {
+                break;
+            }
+            let frac = (self.pos - i as f64) as f32;
+            let a = self.buf[i];
+            let b = self.buf[i + 1];
+            let v = (a + (b - a) * frac)
+                .round()
+                .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+            out.push(v);
+            self.pos += self.step;
+        }
+        // Keep the sample at floor(pos): it is the left endpoint of the next
+        // interpolation. Everything before it is done.
+        let drop_n = (self.pos.floor() as usize).min(self.buf.len().saturating_sub(1));
+        if drop_n > 0 {
+            self.buf.drain(..drop_n);
+            self.pos -= drop_n as f64;
+        }
+    }
+}
+
+/// Stateful canonicalizer for the live tap: accepts interleaved i16 device
+/// samples in arbitrary callback-sized blocks and emits 16 kHz mono i16.
+/// The batch path is `normalize`; this one can run while the user speaks.
+pub struct LiveNormalizer {
+    channels: usize,
+    /// Interleaved samples of an incomplete frame split across callbacks.
+    carry: Vec<i16>,
+    resampler: Option<LinearResampler>,
+}
+
+impl LiveNormalizer {
+    pub fn new(sample_rate: u32, channels: u16) -> Self {
+        let channels = channels.max(1) as usize;
+        let resampler = if sample_rate == TARGET_RATE || sample_rate == 0 {
+            None
+        } else {
+            Some(LinearResampler {
+                step: sample_rate as f64 / TARGET_RATE as f64,
+                pos: 0.0,
+                buf: Vec::new(),
+            })
+        };
+        LiveNormalizer {
+            channels,
+            carry: Vec::new(),
+            resampler,
+        }
+    }
+
+    /// Feeds interleaved i16 device samples; appends canonical (16 kHz mono
+    /// i16) samples to `out`.
+    pub fn push_interleaved(&mut self, data: &[i16], out: &mut Vec<i16>) {
+        if data.is_empty() {
+            return;
+        }
+        let mut buf = std::mem::take(&mut self.carry);
+        buf.extend_from_slice(data);
+        let frame_len = self.channels;
+        let frames = buf.len() / frame_len;
+        let consumed = frames * frame_len;
+
+        let mut mono: Vec<i16> = Vec::with_capacity(frames);
+        for frame in buf[..consumed].chunks_exact(frame_len) {
+            if frame_len == 1 {
+                mono.push(frame[0]);
+            } else {
+                let sum: i32 = frame.iter().map(|&s| s as i32).sum();
+                mono.push((sum / frame_len as i32) as i16);
+            }
+        }
+        self.carry = buf[consumed..].to_vec();
+
+        match &mut self.resampler {
+            None => out.extend_from_slice(&mono),
+            Some(r) => r.push(&mono, out),
+        }
+    }
 }
 
 /// Encodes PCM i16 mono as FLAC in memory (smaller upload than WAV,
@@ -150,5 +250,51 @@ mod tests {
         let samples = vec![0i16; 16_000];
         let flac = encode_flac(&samples, 16_000).unwrap();
         assert_eq!(&flac[..4], b"fLaC");
+    }
+
+    #[test]
+    fn live_normalizer_passes_16k_mono_through() {
+        let mut n = LiveNormalizer::new(16_000, 1);
+        let mut out = Vec::new();
+        n.push_interleaved(&[10, -20, 30], &mut out);
+        n.push_interleaved(&[], &mut out);
+        n.push_interleaved(&[40], &mut out);
+        assert_eq!(out, vec![10, -20, 30, 40]);
+    }
+
+    #[test]
+    fn live_normalizer_handles_stereo_frames_split_across_callbacks() {
+        let mut n = LiveNormalizer::new(16_000, 2);
+        let mut out = Vec::new();
+        // Stereo frames [100, 200], [-50, 50] split mid-frame.
+        n.push_interleaved(&[100], &mut out);
+        assert!(out.is_empty(), "no complete frame yet");
+        n.push_interleaved(&[200, -50], &mut out);
+        assert_eq!(out, vec![150], "first frame completes; second is half-fed");
+        n.push_interleaved(&[50, 0, 1000], &mut out);
+        assert_eq!(out, vec![150, 0, 500]);
+    }
+
+    #[test]
+    fn live_normalizer_downmixes_and_resamples_48k_stereo() {
+        const FRAMES: usize = 4800; // 100 ms at 48 kHz
+        let mut n = LiveNormalizer::new(48_000, 2);
+        let mut out = Vec::new();
+        // Interleaved stereo pairs of [1000, 1000], fed in odd chunks.
+        let data: Vec<i16> = vec![1000; FRAMES * 2];
+        for chunk in data.chunks(301) {
+            n.push_interleaved(chunk, &mut out);
+        }
+        // 48 kHz → 16 kHz: one output per three input frames (within ±1).
+        assert!(
+            (out.len() as i64 - (FRAMES / 3) as i64).abs() <= 1,
+            "len={}",
+            out.len()
+        );
+        assert!(
+            out.iter().all(|&s| (s - 1000).abs() <= 1),
+            "got {:?}",
+            &out[..4]
+        );
     }
 }

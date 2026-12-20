@@ -85,6 +85,7 @@ export const STAGE_NAMES: StageName[] = [
   "vad",
   "persist_audio",
   "transcribe",
+  "live_tail",
   "deliver",
 ];
 
@@ -99,6 +100,7 @@ export const STAGE_BG: Record<StageName, string> = {
   vad: "bg-stage-vad",
   persist_audio: "bg-stage-persist",
   transcribe: "bg-stage-transcribe",
+  live_tail: "bg-stage-live-tail",
   deliver: "bg-stage-deliver",
 };
 
