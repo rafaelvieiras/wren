@@ -1,11 +1,11 @@
 //! Model management for the embedded engine: curated catalog, download with
 //! progress, on-disk cache and integrity verification. **OUTSIDE the core** — the
 //! domain knows nothing about model files. See
-//! `docs/architecture/embedded-engine.md` §Public API Contracts.
+//! `docs/architecture/embedded-engine.md` §Model Catalog.
 //!
-//! The catalog and `model_dir` come ready (data validated in the spike). TRACK A2
-//! implements `local_models`, `download_model` and `delete_model` — without
-//! changing the public signatures or the other files in the crate.
+//! The catalog pins GGUF models by Hugging Face revision and SHA-256 (sizes and
+//! hashes from the `@handy-computer/models` catalog). The worker loads the
+//! single `.gguf` file inside the model directory.
 
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -29,9 +29,14 @@ pub struct ModelFile {
 pub struct ModelInfo {
     pub id: String,
     pub label: String,
-    /// ISO 639-1 or "auto".
+    /// ISO 639-1, "multilingual" or "auto".
     pub language: String,
     pub size_bytes: u64,
+    /// Streaming model: the engine decodes while the user speaks and the
+    /// embedded adapter can serve the live path (`Capabilities::live`).
+    #[serde(default)]
+    pub live: bool,
+    /// Model files (the GGUF engine loads exactly one `.gguf` per model dir).
     pub files: Vec<ModelFile>,
 }
 
@@ -42,29 +47,52 @@ pub struct DownloadProgress {
     pub total: u64,
 }
 
-/// Curated catalog (static). MVP: only Parakeet V3 int8 — multilingual, CPU,
-/// validated in the spike (HuggingFace, ~640 MB). See
-/// `docs/decisions/0004-inference-engine-selection.md`.
+/// Curated catalog (static). Two Parakeet-family GGUF models from
+/// `handy-computer` on Hugging Face (pinned revision, Q8_0 quantization):
+/// Parakeet TDT 0.6B V3 for batch (same multilingual model Wren shipped on
+/// ONNX) and Nemotron 3.5 Streaming for the live path (32 locales, pt-BR and
+/// pt-PT included). Sizes and SHA-256 come from the `@handy-computer/models`
+/// 0.5.0 catalog. See `docs/decisions/0007-transcribe-cpp-streaming-engine.md`.
 pub fn catalog() -> Vec<ModelInfo> {
-    let base = "https://huggingface.co/smcleod/parakeet-tdt-0.6b-v3-int8/resolve/main";
-    let file = |name: &str| ModelFile {
+    const HF: &str = "https://huggingface.co";
+    let file = |repo: &str, revision: &str, name: &str, sha256: &str| ModelFile {
         name: name.to_string(),
-        url: format!("{base}/{name}"),
-        sha256: None,
+        url: format!("{HF}/{repo}/resolve/{revision}/{name}"),
+        sha256: Some(sha256.to_string()),
     };
-    vec![ModelInfo {
-        id: "parakeet-v3-int8".to_string(),
-        label: "Parakeet V3 (multilingual, CPU)".to_string(),
-        language: "auto".to_string(),
-        size_bytes: 640 * 1024 * 1024,
-        files: vec![
-            file("config.json"),
-            file("vocab.txt"),
-            file("nemo128.onnx"),
-            file("decoder_joint-model.int8.onnx"),
-            file("encoder-model.int8.onnx"),
-        ],
-    }]
+    vec![
+        ModelInfo {
+            id: "parakeet-v3".to_string(),
+            label: "Parakeet V3 (multilingual, batch)".to_string(),
+            language: "multilingual".to_string(),
+            size_bytes: 739_508_576,
+            live: false,
+            files: vec![file(
+                "handy-computer/parakeet-tdt-0.6b-v3-gguf",
+                "85ac09ea12fc4b1112fa76810059364bc6adc9de",
+                "parakeet-tdt-0.6b-v3-Q8_0.gguf",
+                "5859f77944efcd8eafa23a6350731960b2b55b2203df51f319665c807d802cc7",
+            )],
+        },
+        ModelInfo {
+            id: "nemotron-3.5-asr-streaming-0.6b".to_string(),
+            label: "Nemotron 3.5 Streaming (multilingual, live)".to_string(),
+            language: "multilingual".to_string(),
+            size_bytes: 751_094_240,
+            live: true,
+            files: vec![file(
+                "handy-computer/nemotron-3.5-asr-streaming-0.6b-gguf",
+                "6d44e540bc31b0de1dbe174a3cea87f53a7f22fb",
+                "nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf",
+                "b94545b313b3223fda7b2857a52681da813935c2127643d1e9ff0c23d988089c",
+            )],
+        },
+    ]
+}
+
+/// Whether `id` is a live-capable model in the catalog.
+pub fn is_live(id: &str) -> bool {
+    catalog().into_iter().any(|m| m.id == id && m.live)
 }
 
 /// Directory where a downloaded model lives inside the cache: `<cache_root>/<id>/`.
@@ -264,7 +292,11 @@ fn download_files(
         // Publish the file only when intact: atomic rename over the `.part`.
         fs::rename(&part, &dest).map_err(|e| {
             let _ = fs::remove_file(&part);
-            PortError::Storage(format!("rename {} → {}: {e}", part.display(), dest.display()))
+            PortError::Storage(format!(
+                "rename {} → {}: {e}",
+                part.display(),
+                dest.display()
+            ))
         })?;
     }
 
@@ -290,8 +322,10 @@ mod tests {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
-            let dir = std::env::temp_dir()
-                .join(format!("wren-embedded-{tag}-{}-{nanos}-{n}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!(
+                "wren-embedded-{tag}-{}-{nanos}-{n}",
+                std::process::id()
+            ));
             fs::create_dir_all(&dir).unwrap();
             TempDir(dir)
         }
@@ -346,7 +380,10 @@ mod tests {
 
                 // Extract the path from the request line "GET /path HTTP/1.1".
                 let first = String::from_utf8_lossy(&raw);
-                let path = first.lines().next().and_then(|l| l.split_whitespace().nth(1));
+                let path = first
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1));
 
                 let (header, body): (String, Vec<u8>) = match status_override {
                     Some(st) => (
@@ -356,7 +393,10 @@ mod tests {
                         Vec::new(),
                     ),
                     None => match path.and_then(|p| {
-                        files.iter().find(|(name, _)| name == p).map(|(_, b)| b.clone())
+                        files
+                            .iter()
+                            .find(|(name, _)| name == p)
+                            .map(|(_, b)| b.clone())
                     }) {
                         Some(bytes) => (
                             format!(
@@ -396,12 +436,28 @@ mod tests {
     #[test]
     fn well_formed_catalog() {
         let cat = catalog();
-        assert_eq!(cat.len(), 1);
-        let m = &cat[0];
-        assert_eq!(m.id, "parakeet-v3-int8");
-        assert_eq!(m.files.len(), 5);
-        assert!(m.size_bytes > 0);
-        assert!(m.files.iter().all(|f| f.url.starts_with("https://")));
+        assert_eq!(cat.len(), 2);
+        let batch = &cat[0];
+        assert_eq!(batch.id, "parakeet-v3");
+        assert!(!batch.live);
+        let live = &cat[1];
+        assert_eq!(live.id, "nemotron-3.5-asr-streaming-0.6b");
+        assert!(live.live);
+        for m in &cat {
+            // GGUF engine: one pinned file per model, with a SHA-256 and revision URL.
+            assert_eq!(m.files.len(), 1, "{} must have one file", m.id);
+            assert!(m.files[0].name.ends_with(".gguf"), "{}", m.files[0].name);
+            assert!(
+                m.files[0].sha256.is_some(),
+                "{} needs a pinned sha256",
+                m.id
+            );
+            assert!(m.files[0].url.starts_with("https://"));
+            assert!(m.size_bytes > 0);
+        }
+        assert!(is_live("nemotron-3.5-asr-streaming-0.6b"));
+        assert!(!is_live("parakeet-v3"));
+        assert!(!is_live("unknown"));
     }
 
     // ── local_models ─────────────────────────────────────────────────────────
@@ -471,7 +527,7 @@ mod tests {
     fn delete_model_absent_is_ok() {
         let tmp = TempDir::new("delete-absent");
         // Never created ⇒ NotFound treated as Ok.
-        delete_model(tmp.path(), "parakeet-v3-int8").unwrap();
+        delete_model(tmp.path(), "parakeet-v3").unwrap();
     }
 
     // ── download (via testable helper against a local server) ────────────────
@@ -543,7 +599,10 @@ mod tests {
         let files = vec![model_file(&base, "a.bin", None)];
 
         let err = download_files(tmp.path(), &files, 10, &|_| {}).unwrap_err();
-        assert!(matches!(err, PortError::Network(_)), "expected Network, got {err:?}");
+        assert!(
+            matches!(err, PortError::Network(_)),
+            "expected Network, got {err:?}"
+        );
         // Nothing was published to the cache.
         assert!(!tmp.path().join("a.bin").exists());
     }
@@ -569,7 +628,10 @@ mod tests {
         let files = vec![model_file(&base, "a.bin", Some(wrong_sha))];
 
         let err = download_files(tmp.path(), &files, a.len() as u64, &|_| {}).unwrap_err();
-        assert!(matches!(err, PortError::Other(_)), "expected Other, got {err:?}");
+        assert!(
+            matches!(err, PortError::Other(_)),
+            "expected Other, got {err:?}"
+        );
         // Neither the final file nor the `.part` is left behind.
         assert!(!tmp.path().join("a.bin").exists());
         assert!(!tmp.path().join("a.bin.part").exists());
@@ -579,6 +641,9 @@ mod tests {
     fn download_model_unknown_id_is_other() {
         let tmp = TempDir::new("dl-unknown");
         let err = download_model(tmp.path(), "does-not-exist", &|_| {}).unwrap_err();
-        assert!(matches!(err, PortError::Other(_)), "expected Other, got {err:?}");
+        assert!(
+            matches!(err, PortError::Other(_)),
+            "expected Other, got {err:?}"
+        );
     }
 }

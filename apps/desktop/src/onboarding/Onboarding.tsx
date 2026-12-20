@@ -376,6 +376,9 @@ function LocalStep() {
                           {t("local.recommended")}
                         </Badge>
                       )}
+                      {m.live && (
+                        <Badge variant="info">{t("local.live")}</Badge>
+                      )}
                       {isActive && (
                         <Badge variant="success">
                           <Check className="size-3" />

@@ -2,7 +2,7 @@
 //!
 //! Always built into the app (see `docs/decisions/0006-unified-single-app.md`);
 //! the `inference` feature only exists to let `wren-embedded`'s own tests skip
-//! compiling the ONNX runtime. See `docs/architecture/embedded-engine.md`.
+//! compiling the C++ engine. See `docs/architecture/embedded-engine.md`.
 //!
 //! Inference runs in a **disposable subprocess** (see
 //! `docs/decisions/0005-disposable-worker-subprocess.md`):
@@ -16,9 +16,9 @@ pub mod transcriber;
 pub mod worker;
 
 pub use models::{
-    catalog, delete_model, download_model, local_models, model_dir, DownloadProgress, ModelFile,
-    ModelInfo,
+    catalog, delete_model, download_model, is_live, local_models, model_dir, DownloadProgress,
+    ModelFile, ModelInfo,
 };
-pub use protocol::{WorkerResult, WORKER_SUBCOMMAND};
+pub use protocol::{SessionMode, WorkerCommand, WorkerEvent, WorkerResult, WORKER_SUBCOMMAND};
 pub use transcriber::EmbeddedTranscriber;
 pub use worker::run_if_worker;

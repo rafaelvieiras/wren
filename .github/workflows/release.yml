@@ -30,10 +30,8 @@ env:
 
 jobs:
   linux:
-    # ort-sys's prebuilt ONNX Runtime binary references glibc 2.38+ symbols
-    # (__isoc23_strtoll and friends), which ubuntu-22.04's glibc 2.35 lacks —
-    # https://github.com/ziglang/zig/issues/17536. Note this raises the
-    # minimum glibc the built .deb/AppImage requires on end-user machines.
+    # Built on ubuntu-24.04 (current LTS runner); this sets the glibc baseline
+    # the .deb/AppImage requires on end-user machines.
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -51,7 +49,8 @@ jobs:
             libgtk-3-dev \
             libsoup-3.0-dev \
             libjavascriptcoregtk-4.1-dev \
-            libasound2-dev
+            libasound2-dev \
+            cmake
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -98,57 +97,6 @@ jobs:
         working-directory: apps/desktop
         run: npm ci
 
-      # ort-sys 2.0.0-rc.12 symlinks the ONNX Runtime DLLs next to the binary
-      # (`target/release`, `release/examples`, `release/deps`). `symlink_file` needs
-      # the `SeCreateSymbolicLinkPrivilege` that only Developer Mode grants, so on a
-      # stock runner it fails and the build script falls back to its
-      # `fs::copy(...).unwrap()`, which dies with "The system cannot find the path
-      # specified" (`build/dynamic_link.rs:42`). Upstream guards the fallback from
-      # ort-sys 2.0.0-rc.14 on, but transcribe-rs pins `ort = "=2.0.0-rc.12"`, so the
-      # privilege is enabled here instead. The runner account is an administrator,
-      # and this key is the documented switch behind that setting.
-      # Delete both steps when transcribe-rs moves past ort rc.14.
-      - name: Enable symlink creation (Windows Developer Mode)
-        shell: pwsh
-        run: |
-          $key = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock"
-          New-Item -Path $key -Force | Out-Null
-          New-ItemProperty -Path $key -Name AllowDevelopmentWithoutDevLicense `
-            -Value 1 -PropertyType DWord -Force | Out-Null
-
-          # Verify the privilege really is available before spending minutes on the
-          # build: the same call ort-sys makes has to succeed here first.
-          $target = Join-Path $env:RUNNER_TEMP "symlink-probe.txt"
-          $link = Join-Path $env:RUNNER_TEMP "symlink-probe-link.txt"
-          "probe" | Set-Content $target
-          try {
-            New-Item -ItemType SymbolicLink -Path $link -Target $target -ErrorAction Stop | Out-Null
-            Write-Host "symlink_file works: $link -> $target"
-          } catch {
-            Write-Host "::error::symlink_file still fails, ort-sys will fall back to fs::copy: $($_.Exception.Message)"
-            exit 1
-          }
-
-      # The symlinks land next to the build script's profile directory, and creating
-      # a link needs its destination directory to exist. rc.12 gets that directory
-      # wrong: `OUT_DIR.ancestors().nth(3)` resolves to `<target>/<triple>/release/build`
-      # instead of `release`, so it writes the DLLs into `release/build` (visible in
-      # its own `cargo:rerun-if-changed` lines) and then looks for
-      # `release/build/examples` and `release/build/deps`, which nothing creates.
-      # rc.14 fixed this by asking cargo for the target directory.
-      - name: Create the directories ort-sys links the ONNX Runtime DLLs into
-        shell: pwsh
-        run: |
-          $targetDir = (cargo metadata --format-version 1 --no-deps | ConvertFrom-Json).target_directory
-          Write-Host "cargo target directory: $targetDir"
-          @("x86_64-pc-windows-msvc/release/build", "release/build") | ForEach-Object {
-            $root = Join-Path $targetDir $_
-            @("", "examples", "deps") | ForEach-Object {
-              New-Item -ItemType Directory -Force -Path (Join-Path $root $_) | Out-Null
-            }
-            Get-ChildItem $root -Directory | Select-Object -ExpandProperty FullName
-          }
-
       - name: Build and upload Windows installers
         uses: tauri-apps/tauri-action@v1.0.0
         env:
@@ -163,10 +111,8 @@ jobs:
           args: --target x86_64-pc-windows-msvc
 
   macos:
-    # Apple Silicon only: ort (ONNX Runtime bindings, used by the embedded
-    # transcription engine) ships no prebuilt binary for x86_64-apple-darwin
-    # — https://github.com/pykeio/ort/issues/556. Intel Mac support would
-    # require compiling ONNX Runtime from source.
+    # Apple Silicon target (aarch64-apple-darwin). The embedded engine is
+    # CPU-only transcribe-cpp (no Metal/SDK features).
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4

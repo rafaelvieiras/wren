@@ -1,307 +1,273 @@
 ---
 title: "Embedded Engine"
-description: "How Wren's offline embedded transcription engine works: the disposable worker subprocess, the IPC protocol, model management, and the public module contracts."
+description: "How Wren's offline embedded transcription engine works: the keep-warm worker subprocess, the framed IPC protocol, the live streaming path, model management, and the public module contracts."
 ---
 
 # Embedded Engine
 
 ## Overview
 
-Wren's embedded transcription engine enables offline dictation without requiring a remote API or separate local server. It implements the core [`Transcriber` port](./provider-model.md) directly within a disposable worker subprocess, using the transcribe-rs bindings to whisper.cpp with Parakeet V3 models.
+Wren's embedded transcription engine enables offline dictation without a remote
+API or a local server. It implements the core [`Transcriber` port](./provider-model.md)
+through a **worker subprocess** that links [`transcribe-cpp`](https://crates.io/crates/transcribe-cpp)
+0.6.0 (ggml) and loads GGUF models — see
+[ADR 0007](../decisions/0007-transcribe-cpp-streaming-engine.md).
 
-For end users, the experience is straightforward: select a model, download it with one click, and dictate offline. From an architecture perspective, the embedded engine is one of several `ProviderKind` options available at runtime—no separate app edition, no extra flags. Because inference runs in a [disposable worker subprocess](../decisions/0005-disposable-worker-subprocess.md) that exits after each transcription, the resident process avoids the memory cost of the inference runtime, making it practical to embed always-on without burdening cloud-only users.
+For end users: select a model, download it with one click, dictate offline.
+The embedded engine is one of the `ProviderKind` options available at runtime —
+no separate app edition, no extra flags. The resident Wren process never links
+the engine; the worker takes the ~0.7–0.9 GB of model memory with it.
 
-This design is enabled by the [embedded-engine decision](../decisions/0003-embedded-engine-over-local-server.md) (choosing an embedded adapter over a self-hosted server pattern) and the [inference engine selection](../decisions/0004-inference-engine-selection.md) (transcribe-rs and Parakeet V3).
+Two engine paths exist behind the same worker:
+
+- **Batch** (`parakeet-v3` default, also the floor for any live failure): one
+  `run()` over the whole clip at the stop.
+- **Live** (`nemotron-3.5-asr-streaming-0.6b`): cache-aware streaming — the
+  worker decodes while the user speaks (`feed`), and the stop pays only
+  `finalize`. The parent exposes `LiveStream::partial()` for display/delivery.
 
 ## Module Layout
-
-The embedded engine lives in the `crates/wren-embedded` crate:
 
 ```
 crates/wren-embedded/
 ├─ Cargo.toml
+├─ examples/worker_cli.rs # Smoke-test binary for the worker protocol
 └─ src/
    ├─ lib.rs         # Module declarations and public API re-exports
-   ├─ protocol.rs    # IPC message format (parent ↔ worker)
-   ├─ worker.rs      # Worker subprocess: links transcribe-rs, loads model, transcribes
-   ├─ transcriber.rs # EmbeddedTranscriber adapter: implements Transcriber port via subprocess
-   └─ models.rs      # Model catalog, download, caching, and lifecycle
+   ├─ protocol.rs    # JSONL IPC frames (commands, events, WorkerResult, PCM base64)
+   ├─ worker.rs      # Worker: links transcribe-cpp, loads the GGUF, serves sessions
+   ├─ transcriber.rs # EmbeddedTranscriber + EmbeddedLiveStream + keep-warm pool
+   └─ models.rs      # Catalog (pinned GGUF models), download, cache, lifecycle
 ```
 
-## Parent/Worker Subprocess Architecture
+## Parent/Worker Architecture
 
-The parent process (the main Wren app) and worker process are both instances of the same binary, differentiated by a hidden subcommand marker.
+Both processes are instances of the same executable, differentiated by the
+hidden subcommand `__wren-transcribe-worker` (`WORKER_SUBCOMMAND`).
 
-**Parent process** (the adapter, `transcriber.rs`):
-- Spawns a worker subprocess via `current_exe` with a hidden subcommand flag
-- Does NOT link transcribe-rs or the ONNX runtime
-- Sends raw PCM audio via subprocess stdin
-- Parses JSON result from subprocess stdout
-- Maps subprocess errors to recoverable `PortError`
+**Parent** (`transcriber.rs`):
+- Spawns the worker (`current_exe __wren-transcribe-worker <MODEL_DIR>`) and
+  waits for `{"type":"ready","load_ms":N}`.
+- Talks newline-delimited JSON; a reader thread dispatches events into shared
+  state; `stderr` is drained into a bounded buffer for error messages.
+- Never links `transcribe-cpp`.
 
-**Worker process** (`worker.rs`):
-- Launched early in `main()`, before Tauri initialization
-- Links transcribe-rs and the ONNX inference library
-- Loads the model from disk
-- Processes PCM samples from stdin
-- Writes JSON result to stdout and exits
+**Worker** (`worker.rs`):
+- Launched early in `main`, before Tauri initialization.
+- Loads the single `.gguf` in `<MODEL_DIR>` and emits `ready`.
+- Serves one session at a time until stdin closes: `begin` creates a batch
+  session (accumulates PCM) or a stream session (feeds the engine while
+  emitting `progress`), `finalize` returns `result`, `cancel` answers
+  `cancelled`. Session errors become `error` frames; the worker stays warm.
 
-Because the worker is the Wren binary itself invoked with a subcommand, there is no separate binary to package. The inference runtime exists only within the worker process's memory; once the worker exits, its memory is reclaimed.
+## Keep-Warm Pool
+
+Measured model load is 0.4–0.7 s (mmap, warm cache). The pool keeps **one**
+loaded worker idle for 60 s (`WORKER_IDLE_TIMEOUT`) after the last session, then
+terminates it so its memory is released. The app pre-warms a worker when the
+embedded provider is built (`EmbeddedTranscriber::warm()`), so the first
+dictation — and a live stream's first word — does not wait for the load.
+Capture starts before `start_stream` is called; the live tap buffers blocks in a
+bounded queue (256 blocks) while a cold worker loads, and the batch floor still
+sees the whole clip.
 
 ## IPC Protocol
 
-### Invocation
+Transport: **one JSON object per line**, both directions. PCM is base64-encoded
+raw **i16 LE mono 16 kHz** (32 KB/s of audio → ~43 KB/s on the pipe; the
+envelope is negligible and the channel stays inspectable). Diagnostics go to
+stderr; stdout carries only protocol frames. Out of scope: version negotiation
+(both ends ship together) and concurrent sessions on one worker.
 
-The parent spawns the worker as follows:
-
-```bash
-<wren_binary_path> __wren-transcribe-worker <MODEL_DIR>
-```
-
-The string `__wren-transcribe-worker` is a constant subcommand marker (`WORKER_SUBCOMMAND`). The `<MODEL_DIR>` is the absolute path to the cached model directory.
-
-### Input
-
-The parent writes raw PCM audio samples to the worker's stdin:
-
-- Format: signed 16-bit integer (i16), mono, little-endian
-- Sample rate: 16 kHz
-- No headers or framing—samples flow continuously until EOF
-- The parent closes stdin to signal end-of-audio
-
-Wren's internal `AudioClip` format matches this specification exactly.
-
-### Output: Success
-
-On successful transcription, the worker writes exactly one JSON line to stdout and exits with code 0:
+### Handshake
 
 ```json
-{"text": "...", "language": null, "load_ms": 123, "infer_ms": 456}
+{"type":"ready","load_ms":410}
 ```
 
-This corresponds to the `WorkerResult` struct in `protocol.rs`. Fields:
-- `text`: The recognized speech (always present)
-- `language`: Detected language code, if available (may be `null`)
-- `load_ms`: Time to load the model (milliseconds)
-- `infer_ms`: Time to run inference (milliseconds)
+### Batch session
 
-### Output: Error
+```json
+→ {"type":"begin","mode":"batch","language":"pt","prompt":null}
+← {"type":"started"}
+→ {"type":"feed","pcm":"<base64>"}        (chunked; 1 s per frame in the adapter)
+→ {"type":"finalize"}
+← {"type":"result","text":"…","language":"pt-BR","load_ms":410,"infer_ms":891}
+```
 
-On error, the worker writes a message to stderr and exits with a non-zero code. The adapter (`transcriber.rs`) maps this to `PortError::Other`.
+### Stream session
+
+```json
+→ {"type":"begin","mode":"stream","language":"pt"}
+← {"type":"started"}
+→ {"type":"feed","pcm":"<base64>"}        (100 ms = 1600 samples per frame)
+← {"type":"progress","full":"…","committed":"","tentative":"…","audio_committed_ms":8300}
+→ {"type":"finalize"}
+← {"type":"result","text":"…","language":"pt-BR","load_ms":392,"infer_ms":1315}
+```
+
+- `stream` sessions require a model whose engine capabilities report
+  streaming; otherwise the worker answers `{"type":"error", …}`.
+- Engine options: lookahead `att_context_right = 6` (~480 ms; measured RTF
+  0.14–0.16 with batch-level WER), `commit_policy = Auto`,
+  `stable_prefix_agreement_n = 3`. Language hints are mapped to the model's
+  advertised codes (`pt` → `pt-BR` on Nemotron).
+- **`committed` from the engine is not trusted for the port:** it stays empty
+  for Nemotron 3.5 (the extra space token breaks the engine's prefix). The
+  parent computes the committed prefix itself — longest common prefix of the
+  last 3 `full` hypotheses, cut at the last whitespace so partial words never
+  commit, append-only (see `CommittedTracker` in `transcriber.rs`). Measured:
+  0 violations in 48 stream runs.
+
+### Control / errors
+
+- `{"type":"cancel"}` → `{"type":"cancelled"}`. The parent's `LiveStream::cancel()`
+  does **not** rely on the frame: it terminates the worker immediately (Escape
+  must return at once even mid-compute, and the disposable worker takes its
+  memory with it). The frame exists for a host that wants to keep the worker.
+- `{"type":"error","message":"…"}` — a failed `begin` or a failed session. After
+  a session error the worker stays warm; the parent's `finalize` surfaces the
+  error, which makes the core fall back to batch once.
+- Parent `feed` is a no-op after `cancel`/`finalize` (port contract).
 
 ## Public API Contracts
 
-### `worker.rs` — Subprocess Entry Point
+### `worker.rs`
 
 ```rust
-/// If args indicate the worker subcommand, execute the worker and return the exit code.
-/// Called early in the app's main(), before any Tauri initialization.
+/// Executes the worker when args carry the hidden subcommand.
 pub fn run_if_worker(args: &[String]) -> Option<std::process::ExitCode>;
 ```
 
-When `run_if_worker` returns `Some(code)`, the main process exits immediately with that code; the Tauri app never starts.
-
-### `transcriber.rs` — Adapter (Parent Side)
+### `transcriber.rs`
 
 ```rust
-pub struct EmbeddedTranscriber { /* model_dir, worker_exe */ }
+pub struct EmbeddedTranscriber { /* model_dir, worker_exe, live, pool */ }
 
 impl EmbeddedTranscriber {
+    /// Model id = directory name; `live` comes from the catalog.
     pub fn new(model_dir: std::path::PathBuf) -> Self;
+    /// Starts loading a warm worker in the background (no-op if already warm).
+    pub fn warm(&self);
 }
 
 impl wren_core::Transcriber for EmbeddedTranscriber {
-    // Spawns worker subprocess, sends audio via stdin, parses result.
+    fn capabilities(&self) -> Capabilities; // live = catalog live model; never sends audio out; no credential
+    fn transcribe(&self, clip: &AudioClip, options: &TranscriptionOptions) -> Result<Transcript, PortError>;
+    fn start_stream(&self, options: &TranscriptionOptions) -> Result<Arc<dyn LiveStream>, PortError>;
 }
 ```
 
-The adapter implements the core `Transcriber` port. Calling `transcribe()` on it spawns a worker, sends audio, waits for the result, and returns it as a `TranscriptionResult`.
+`start_stream` returns `PortError::LiveUnsupported` for batch-only models;
+`finalize` returns the tail transcript (the core falls back to `transcribe`
+once when it errors or is empty).
 
-### `models.rs` — Model Catalog and Lifecycle
+### `models.rs`
 
 ```rust
-pub struct ModelFile {
-    pub name: String,
-    pub url: String,
-    pub sha256: Option<String>,
-}
-
+pub struct ModelFile { pub name: String, pub url: String, pub sha256: Option<String> }
 pub struct ModelInfo {
-    pub id: String,
-    pub label: String,
-    pub language: String,
-    pub size_bytes: u64,
-    pub files: Vec<ModelFile>,
+    pub id: String, pub label: String, pub language: String,
+    pub size_bytes: u64, pub live: bool, pub files: Vec<ModelFile>,
 }
+pub struct DownloadProgress { pub downloaded: u64, pub total: u64 }
 
-pub struct DownloadProgress {
-    pub downloaded: u64,
-    pub total: u64,
-}
-
-/// Returns the static curated catalog of available models.
 pub fn catalog() -> Vec<ModelInfo>;
-
-/// Returns the directory where a (downloaded) model resides within the cache.
-pub fn model_dir(cache_root: &std::path::Path, id: &str) -> std::path::PathBuf;
-
-/// Returns IDs of models already present and verified in the cache.
-pub fn local_models(cache_root: &std::path::Path) -> Vec<String>;
-
-/// Downloads all files for a model to the cache, reporting aggregated progress.
-/// Verifies size and SHA256 (when available). Idempotent.
-pub fn download_model(
-    cache_root: &std::path::Path,
-    id: &str,
-    progress: &dyn Fn(DownloadProgress),
-) -> Result<(), wren_core::PortError>;
-
-pub fn delete_model(cache_root: &std::path::Path, id: &str) -> Result<(), wren_core::PortError>;
+pub fn is_live(id: &str) -> bool;
+pub fn model_dir(cache_root: &Path, id: &str) -> PathBuf;
+pub fn local_models(cache_root: &Path) -> Vec<String>;
+pub fn download_model(cache_root: &Path, id: &str, progress: &dyn Fn(DownloadProgress)) -> Result<(), PortError>;
+pub fn delete_model(cache_root: &Path, id: &str) -> Result<(), PortError>;
 ```
 
-## Model Catalog and Management
+## Model Catalog
 
-### MVP Catalog
+Pinned GGUF Q8_0 files from `handy-computer` on Hugging Face (revision + SHA-256
+from the `@handy-computer/models` 0.5.0 catalog):
 
-The initial model catalog contains a single curated model:
+| ID | Source (repo @ revision) | File | Size | Live | Languages |
+|---|---|---|---|---|---|
+| `parakeet-v3` | `handy-computer/parakeet-tdt-0.6b-v3-gguf` @ `85ac09ea` | `parakeet-tdt-0.6b-v3-Q8_0.gguf` | 739.5 MB | no (batch default) | 25 (incl. pt) |
+| `nemotron-3.5-asr-streaming-0.6b` | `handy-computer/nemotron-3.5-asr-streaming-0.6b-gguf` @ `6d44e540` | `nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf` | 751.1 MB | **yes** | 32 locales (incl. pt-BR, pt-PT) |
 
-| ID | Source | Files | Size | Language |
-|---|---|---|---|---|
-| `parakeet-v3-int8` | HuggingFace (`smcleod/parakeet-tdt-0.6b-v3-int8/main`) | `config.json`, `vocab.txt`, `nemo128.onnx`, `decoder_joint-model.int8.onnx`, `encoder-model.int8.onnx` | ~640 MB | English/Portuguese |
-
-### Download and Caching
-
-When a user downloads a model, all files are fetched from their `url` to `<cache_root>/<id>/`. The download function:
-
-- Verifies file size
-- Verifies SHA256 checksum (when provided in the catalog)
-- Is idempotent: re-downloading an already-cached model re-verifies but does not re-fetch
-- Emits progress callbacks for UI display
-
-### Lifecycle
-
-Users can:
-- List available models via `catalog()`
-- List already-downloaded models via `local_models(cache_root)`
-- Download a model via `download_model(cache_root, id, progress)`
-- Delete a cached model via `delete_model(cache_root, id)`
+- `local_models` lists a model when its directory exists and every catalog file
+  is present with size > 0.
+- `download_model` fetches each file to `<file>.part`, verifies SHA-256, then
+  renames; idempotent (intact files are skipped); emits aggregate progress.
+  The old `parakeet-v3-int8` ONNX directory is not in the catalog and is ignored.
+- `delete_model` removes the model directory (idempotent).
+- Adding a model means adding one `ModelInfo` with a pinned revision and
+  SHA-256; the worker requires exactly one `.gguf` file in the model directory.
 
 ## Integration with `ProviderConfig`
 
-The core `ProviderConfig` struct gains a `kind` field of type `ProviderKind`:
-
-```rust
-pub enum ProviderKind {
-    RemoteApi,  // Cloud API (default, for backward compatibility)
-    Embedded,   // Offline embedded engine
-}
-```
-
-For a provider of kind `Embedded`:
-- `base_url`: empty string (unused)
-- `api_key`: `None` (unused)
-- `model`: the model ID (e.g., `"parakeet-v3-int8"`)
-- `sends_audio_externally`: `false` (audio stays local)
-
-The `kind` field defaults to `RemoteApi` for backward compatibility with existing configuration.
+For `kind: "embedded"`: `base_url` is empty, `api_key` is `None`, `model` is
+the model ID (also the cache directory name), `sends_audio_externally` is
+`false`. The `kind` field defaults to `RemoteApi` for old settings.
 
 ## Tauri Commands
 
-The Tauri backend (`apps/desktop/src-tauri`) exposes these commands for model management:
-
-- **`embedded_catalog() -> Vec<ModelInfoDTO>`**  
-  Returns the list of available models, including id, label, language, and size in bytes.
-
-- **`embedded_local_models() -> Vec<String>`**  
-  Returns the list of model IDs that are currently downloaded and cached.
-
-- **`embedded_download_model(id: String)` (async)**  
-  Downloads the specified model. Emits progress events via the `embedded://download-progress` event channel with payload:
-  ```json
-  {"id": "...", "downloaded": 123456, "total": 789012, "done": false, "error": null}
-  ```
-  On completion or error, `done` is set to `true`.
-
-- **`embedded_delete_model(id: String)`**  
-  Deletes the specified model from the cache.
-
-- **Model selection** uses the existing `save_settings` command: the UI creates or activates a provider with `kind: Embedded`, sets its `model` field to the desired model ID, and makes it the `active_provider_id`.
+- **`embedded_catalog() -> Vec<ModelInfoDto>`** — `{ id, label, language,
+  sizeBytes, live }` per catalog model.
+- **`embedded_local_models() -> Vec<String>`** — downloaded IDs.
+- **`embedded_download_model(id)` (async)** — emits progress on
+  `embedded://download-progress`: `{ id, downloaded, total, done, error }`.
+- **`embedded_delete_model(id)`** — removes a cached model.
+- Model selection uses `save_settings`; `build_embedded_transcriber` constructs
+  `EmbeddedTranscriber::new(model_dir)` and calls `warm()`.
 
 ## Build and Cache Locations
 
-### Build
-
-The embedded engine is **always built and included**, with no separate editions or feature flags for users:
+The `wren-embedded` crate is a normal dependency of the app with
+`features = ["inference"]` enabled. That feature links `transcribe-cpp` 0.6.0
+(`default-features = false`, CPU-only: no Vulkan/CUDA/Metal SDK needed) and
+compiles its C++ core from source — the build needs **CMake** and a **C++
+toolchain** (CI runners and standard dev machines have both).
 
 ```bash
-npm run app          # tauri dev
-npm run build        # production build
+cargo build                      # builds the C++ engine once per profile
+cargo build -p wren-embedded --examples --features inference   # worker_cli
 ```
 
-Internally, the `wren-embedded` crate is a normal dependency of the app with `features = ["inference"]` enabled. The inference feature causes the crate to link transcribe-rs and the ONNX runtime (`ort-sys`).
-
-- **First build:** takes ~1 minute (ort-sys downloads and compiles the pre-built ONNX runtime)
-- **Subsequent builds:** use cached ONNX runtime
-- **Debug builds:** inference is slow; use `--release` to measure real latency
-
-### Model Cache Location
-
-Models are stored in:
+Model cache (`models_cache_root`):
 
 - **Linux:** `~/.local/share/wren/models/<id>/`
 - **macOS:** `~/Library/Application Support/wren/models/<id>/`
 - **Windows:** `%APPDATA%\wren\models\<id>\`
 
-These paths correspond to the platform's standard data directories as returned by `directories` or similar APIs.
+Tests in this crate run without the engine (`cargo test -p wren-embedded`
+compiles no C++): the IPC and adapter tests use fake worker scripts.
 
-### Testing Models Without Compilation
+## Testing and Measurement
 
-To run model tests without compiling the ONNX runtime:
-
-```bash
-cargo test -p wren-embedded
-```
-
-When running tests in isolation (the `-p` flag), the crate's `inference` feature is not activated, avoiding the expensive compilation step. This is useful for testing catalog logic, download idempotence, and cache integrity without pulling in the inference library.
-
-## Testing
-
-### Transcriber Contract
-
-The `transcriber.rs` and `worker.rs` modules are tested via the core `Transcriber` contract suite:
-
-- Valid audio → correct text
-- Cancellation (via epoch counter) → graceful interruption
-- Worker errors → recoverable `PortError`
-
-End-to-end tests with real models run only in the integration suite. Unit tests use a mock worker to validate the IPC contract without expensive inference.
-
-### Models Catalog and Lifecycle
-
-Tests in `models.rs` verify:
-
-- Catalog is well-formed and static
-- `download_model` is idempotent
-- Integrity verification rejects corrupted files
-- `local_models` reflects the current cache state
-- Download progress callbacks are emitted correctly
-
-### Integration Tests
-
-Full app integration tests:
-
-- Single app build (no editions)
-- Real end-to-end offline dictation
-- Memory measurement: resident process RSS should return to baseline after transcription (validating that the worker subprocess is truly disposable)
+- **Port contract:** `crates/wren-core` tests cover the live path through a
+  fake transcriber (feed while recording, tail at stop, fallback once, cancel
+  in both states, batch-only provider). `crates/wren-embedded` tests cover the
+  JSONL frames, the parent-side agreement tracker, keep-warm reuse, the idle
+  reaper, cancel and the worker errors via shell fake workers.
+- **Engine gate (`wren-bench`):** `wren-bench --embedded <MODEL_DIR>` runs the
+  batch pipeline over the golden set; `--live` runs the live contract on a live
+  model (unpaced pass for effective RTF, real-time paced pass for stop → final
+  tail and time to first committed text) and prints WER/PER/capitalization.
+  Measured 2026-12-20 (Ryzen 6C/12T, Nemotron 3.5 Q8_0, CPU): RTF 0.140–0.150,
+  tail median 87 ms (p95 94 ms), first commit 1.3–2.4 s; WER matched batch on
+  3 of 4 public clips.
 
 ## Resource Budget
 
-As detailed in the [Resource Budget](../reference/resource-budget.md), the memory cost of the embedded engine is managed through the disposable worker design. The resident process never loads the ONNX inference runtime (the worker does); after each transcription, the worker exits and its memory is freed. The only persistent cost to the app is ~25 MB for the ONNX runtime binary in the app bundle, which is acceptable.
+The resident process never links the engine. The worker's memory (mmap'd
+weights and buffers, ~0.7–0.9 GB with Nemotron Q8_0) is the cost of the
+embedded provider; it stays for the keep-warm window (up to 60 s after a
+session) and is released when the worker is terminated. See
+[Resource Budget](../reference/resource-budget.md) and
+[ADR 0007](../decisions/0007-transcribe-cpp-streaming-engine.md).
 
 ## Future Work
 
-The following items are deferred beyond the initial MVP:
-
-- **Expanded model catalog:** Additional models (Whisper/GPU, smaller parameter variants) can be added to the catalog and hosted by the same HuggingFace mechanism.
-- **Keep-warm with idle timeout:** Refinement to reduce latency on repeated transcriptions (currently each transcription is cold-started).
-- **Configurable cache location:** Allow users to override the default model cache path.
+- Upstream the Nemotron `committed` prefix fix; drop the parent-side agreement
+  when the engine's `committed` is trustworthy.
+- More live models in the catalog (Voxtral Realtime, Moonshine Streaming) behind
+  the same measured RTF gate.
+- GPU backends as opt-in builds (Vulkan/Metal/CUDA features of
+  `transcribe-cpp`); CPU is the default until the measured spikes are resolved.
+- Configurable cache location and keep-warm timeout.

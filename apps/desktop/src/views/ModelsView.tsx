@@ -308,6 +308,9 @@ function ModelCard({
                   {t("badge.recommended")}
                 </Badge>
               )}
+              {model.live && (
+                <Badge variant="info">{t("badge.live")}</Badge>
+              )}
               {isActive && (
                 <Badge variant="success" className="animate-pop">
                   <Check className="size-3" />

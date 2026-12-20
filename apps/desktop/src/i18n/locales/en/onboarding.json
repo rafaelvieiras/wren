@@ -21,6 +21,7 @@
   "local.title": "Choose a local model",
   "local.description": "Larger models transcribe more accurately but need more computer power and disk space.",
   "local.recommended": "Recommended",
+  "local.live": "Live streaming",
   "local.hardwareNote.ok": "Your computer looks capable of running this comfortably.",
   "local.hardwareNote.limited": "Your computer has only {{cores}} CPU core(s). Local transcription will still work, but long dictations may feel slow — if that happens, try a smaller model or switch to a remote provider later in Settings.",
   "local.download": "Download",

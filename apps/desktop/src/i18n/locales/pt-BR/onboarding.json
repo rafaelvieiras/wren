@@ -21,6 +21,7 @@
   "local.title": "Escolha um modelo local",
   "local.description": "Modelos maiores transcrevem com mais precisão, mas exigem mais poder de processamento e espaço em disco.",
   "local.recommended": "Recomendado",
+  "local.live": "Ao vivo",
   "local.hardwareNote.ok": "Seu computador parece capaz de rodar isso com folga.",
   "local.hardwareNote.limited": "Seu computador tem apenas {{cores}} núcleo(s) de CPU. A transcrição local ainda vai funcionar, mas textos longos podem ficar lentos — se isso acontecer, tente um modelo menor ou troque para um provider remoto depois em Configurações.",
   "local.download": "Baixar",

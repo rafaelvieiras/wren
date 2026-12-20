@@ -122,6 +122,8 @@ export interface EmbeddedModel {
   /** ISO 639-1 ("pt", "en") ou "multi". */
   language: string;
   sizeBytes: number;
+  /** Streaming model: decodes live while the user speaks. */
+  live: boolean;
 }
 
 /** Payload of the `embedded://download-progress` event. */

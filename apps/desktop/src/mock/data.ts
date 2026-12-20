@@ -341,21 +341,17 @@ export const metrics = [
 export const embeddedCatalog = [
   {
     id: "parakeet-v3",
-    label: "Parakeet V3 (NVIDIA)",
-    language: "multi",
-    sizeBytes: 2.4 * 1024 * MB,
+    label: "Parakeet V3 (multilingual, batch)",
+    language: "multilingual",
+    sizeBytes: 705 * MB,
+    live: false,
   },
   {
-    id: "whisper-base",
-    label: "Whisper Base",
-    language: "multi",
-    sizeBytes: 142 * MB,
-  },
-  {
-    id: "whisper-small-pt",
-    label: "Whisper Small (Portuguese)",
-    language: "pt",
-    sizeBytes: 466 * MB,
+    id: "nemotron-3.5-asr-streaming-0.6b",
+    label: "Nemotron 3.5 Streaming (multilingual, live)",
+    language: "multilingual",
+    sizeBytes: 716 * MB,
+    live: true,
   },
 ];
 
