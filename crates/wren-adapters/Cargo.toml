@@ -24,3 +24,8 @@ audioadapter-buffers = "3.0"
 flacenc = { version = "0.5.1", default-features = false }
 earshot = "1.1.0"
 rodio = { version = "0.22.2", default-features = false, features = ["playback"] }
+base64 = "0.22"
+tokio = { version = "1", features = ["rt", "sync", "time", "net", "macros"] }
+tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+

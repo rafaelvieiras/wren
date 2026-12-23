@@ -260,6 +260,7 @@ function StageLegend() {
 }
 
 function MetricCard({ m }: { m: SessionMetrics }) {
+  const { t } = useTranslation("diagnostics");
   // Slowest stage: highlighted in the numbers (the color legend lives at the top).
   const slowest: StageName | null = m.stages.length
     ? m.stages.reduce((a, b) => (a.duration_ms >= b.duration_ms ? a : b)).stage
@@ -274,6 +275,14 @@ function MetricCard({ m }: { m: SessionMetrics }) {
         </span>
         {m.provider_id && (
           <span className="text-xs text-muted-foreground">{m.provider_id}</span>
+        )}
+        {m.live && (
+          <span className="text-xs text-info">{t("telemetry.live")}</span>
+        )}
+        {m.estimated_cost_usd != null && (
+          <span className="text-xs text-muted-foreground tabular-nums">
+            {t("telemetry.cost", { cost: m.estimated_cost_usd.toFixed(4) })}
+          </span>
         )}
         <span className="ml-auto text-sm font-semibold tabular-nums text-foreground">
           {m.total_ms} ms

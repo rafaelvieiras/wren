@@ -300,6 +300,9 @@ mod tests {
             api_key: Some("test-key".into()),
             model: "whisper-test".into(),
             sends_audio_externally: false,
+            live_format: None,
+            batch_model: None,
+            live_url: None,
         }
     }
 
@@ -406,6 +409,9 @@ mod tests {
             api_key: Some("k".into()),
             model: "whisper-large-v3-turbo".into(),
             sends_audio_externally: true,
+            live_format: None,
+            batch_model: None,
+            live_url: None,
         };
         let transcriber = RemoteApiTranscriber::new(provider).unwrap();
         let caps = transcriber.capabilities();
@@ -430,6 +436,9 @@ mod tests {
             api_key: None,
             model: "whisper-1".into(),
             sends_audio_externally: false,
+            live_format: None,
+            batch_model: None,
+            live_url: None,
         };
         let transcriber = RemoteApiTranscriber::new(provider).unwrap();
         let caps = transcriber.capabilities();

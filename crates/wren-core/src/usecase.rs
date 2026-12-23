@@ -390,6 +390,8 @@ impl DictationService {
                     stages,
                     rss_start,
                     rss_peak,
+                    false,
+                    None,
                 );
                 self.feedback.failed("no speech detected — nothing sent");
                 return Ok(());
@@ -419,6 +421,7 @@ impl DictationService {
         // never an alternative reachable only by configuration.
         let mut feeder = self.live_feeder.lock().unwrap().take();
         let mut latency_ms = 0u64;
+        let mut live_used = false;
         let result = if let Some(feeder) = feeder.as_mut() {
             let started = self.clock.now_ms();
             feeder.finish_feeding();
@@ -431,7 +434,11 @@ impl DictationService {
             });
             latency_ms += tail_ms;
             match finalized {
-                Ok(t) if !t.text.trim().is_empty() => Ok(t),
+                Ok(mut t) if !t.text.trim().is_empty() => {
+                    t.live = true;
+                    live_used = true;
+                    Ok(t)
+                }
                 _ if self.epoch.load(Ordering::SeqCst) != my_epoch => {
                     // Escape cancelled the session while finalize was in
                     // flight: do not pay a batch fallback for a result that is
@@ -490,6 +497,8 @@ impl DictationService {
                 stages,
                 rss_start,
                 rss_peak,
+                false,
+                self.transcriber.estimated_cost_usd(clip.duration_ms),
             );
             return Ok(());
         }
@@ -516,6 +525,8 @@ impl DictationService {
                     stages,
                     rss_start,
                     rss_peak,
+                    false,
+                    None,
                 );
                 return Err(err);
             }
@@ -561,6 +572,8 @@ impl DictationService {
             stages,
             rss_start,
             rss_peak,
+            live_used,
+            self.transcriber.estimated_cost_usd(clip.duration_ms),
         );
 
         deliver_result?;
@@ -581,6 +594,8 @@ impl DictationService {
         stages: Vec<StageTiming>,
         rss_start: Option<u64>,
         rss_peak: Option<u64>,
+        live: bool,
+        estimated_cost_usd: Option<f64>,
     ) {
         let total_ms = stages.iter().map(|s| s.duration_ms).sum();
         self.telemetry.record(&SessionMetrics {
@@ -594,6 +609,8 @@ impl DictationService {
             stages,
             rss_start_bytes: rss_start,
             rss_peak_bytes: rss_peak,
+            live,
+            estimated_cost_usd,
         });
     }
 
@@ -641,6 +658,8 @@ impl DictationService {
                     stages,
                     rss_start,
                     rss_peak,
+                    false,
+                    None,
                 );
                 return Err(err);
             }
@@ -664,6 +683,8 @@ impl DictationService {
             stages,
             rss_start,
             rss_peak,
+            false,
+            self.transcriber.estimated_cost_usd(clip.duration_ms),
         );
         Ok(transcript)
     }
@@ -703,6 +724,7 @@ pub fn partial_transcript(
         latency_ms: 0,
         created_at_ms: 0,
         recorded_duration_ms: None,
+        live: false,
     }
 }
 
@@ -1604,9 +1626,11 @@ mod tests {
         // History latency = the tail only (one FakeClock tick), not the batch call.
         assert_eq!(saved[0].latency_ms, 100);
         assert_eq!(saved[0].audio_duration_ms, 1500);
+        assert!(saved[0].live, "history records the live transport");
 
         let records = h.telemetry.records.lock().unwrap();
         assert_eq!(records.len(), 1);
+        assert!(records[0].live, "telemetry records the live transport");
         let stages: Vec<Stage> = records[0].stages.iter().map(|s| s.stage).collect();
         assert_eq!(
             stages,

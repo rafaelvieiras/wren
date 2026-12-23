@@ -19,6 +19,8 @@
   "file.copy": "copiar caminho",
   "telemetry.refreshTooltip": "Recarregar métricas",
   "telemetry.summary": "Últimas {{count}} sessões · memória = pico de RSS do processo (local, nunca sai da máquina)",
+  "telemetry.live": "ao vivo",
+  "telemetry.cost": "est. ${{cost}}",
   "telemetry.loading": "Carregando…",
   "telemetry.empty": "Nenhuma sessão medida ainda. Faça um ditado e volte aqui."
 }

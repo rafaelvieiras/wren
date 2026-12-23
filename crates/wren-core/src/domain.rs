@@ -52,6 +52,10 @@ pub struct Transcript {
     /// `None` in old records (predating the compression).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recorded_duration_ms: Option<u64>,
+    /// True when the text came from a live session (decoded while the user
+    /// spoke) rather than from the batch floor. Absent in old records ⇒ false.
+    #[serde(default)]
+    pub live: bool,
 }
 
 /// What a `Transcriber` adapter can do — checked by the core and the UI
@@ -150,6 +154,13 @@ pub struct SessionMetrics {
     /// Largest RSS observed during processing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rss_peak_bytes: Option<u64>,
+    /// True when the session was decoded live while the user spoke.
+    #[serde(default)]
+    pub live: bool,
+    /// Local estimate of what this dictation cost, when the provider bills
+    /// per minute and the adapter knows the list price. Never leaves the machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_cost_usd: Option<f64>,
 }
 
 /// Outcome of a history entry.
@@ -192,6 +203,9 @@ pub struct HistoryEntry {
     /// `Transcript::recorded_duration_ms`). `None` on old lines.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recorded_duration_ms: Option<u64>,
+    /// Whether the text came from a live session (decoded while speaking).
+    #[serde(default)]
+    pub live: bool,
 }
 
 impl HistoryEntry {
@@ -208,6 +222,7 @@ impl HistoryEntry {
             error: None,
             audio_path: None,
             recorded_duration_ms: transcript.recorded_duration_ms,
+            live: transcript.live,
         }
     }
 
@@ -229,6 +244,7 @@ impl HistoryEntry {
             error: Some(error),
             audio_path,
             recorded_duration_ms: None,
+            live: false,
         }
     }
 }
@@ -245,6 +261,23 @@ pub enum ProviderKind {
     /// Embedded engine (Phase 2): `model` is the local model id; no `base_url`
     /// or credential; `sends_audio_externally=false`.
     Embedded,
+}
+
+/// Wire protocol of a remote **live** (WebSocket) provider. `RemoteApi` with
+/// `live_format = None` keeps the OpenAI-compatible batch adapter; when set,
+/// `RemoteLiveTranscriber` owns both the live session and the provider's batch
+/// fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveFormat {
+    /// OpenAI realtime transcription (`wss://…/realtime?intent=transcription`).
+    OpenAiRealtime,
+    /// Deepgram live streaming (`/v1/listen`).
+    Deepgram,
+    /// ElevenLabs Scribe realtime (`/v1/speech-to-text/realtime`).
+    ElevenLabs,
+    /// Soniox real-time (`stt-rt.soniox.com/transcribe-websocket`).
+    Soniox,
 }
 
 /// Description of a transcription provider — data, not code (doc 03).
@@ -264,6 +297,17 @@ pub struct ProviderConfig {
     /// Explicit egress (doc 02, invariant 4): the UI warns when the audio
     /// leaves the machine. `localhost` and `Embedded` ⇒ false.
     pub sends_audio_externally: bool,
+    /// Remote live protocol; absent ⇒ OpenAI-compatible batch only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_format: Option<LiveFormat>,
+    /// Model used by the batch fallback when it differs from the live model
+    /// (e.g. `gpt-live-transcribe` live vs `gpt-4o-transcribe` batch).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_model: Option<String>,
+    /// Full WebSocket URL override for the live session (protocol-specific
+    /// defaults derive it from `base_url`; Soniox's live host differs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_url: Option<String>,
 }
 
 /// Options for an individual transcription.
@@ -471,6 +515,9 @@ pub fn factory_presets() -> Vec<ProviderConfig> {
             api_key: None,
             model: "whisper-large-v3-turbo".into(),
             sends_audio_externally: true,
+            live_format: None,
+            batch_model: None,
+            live_url: None,
         },
         ProviderConfig {
             id: "openai".into(),
@@ -480,6 +527,9 @@ pub fn factory_presets() -> Vec<ProviderConfig> {
             api_key: None,
             model: "whisper-1".into(),
             sends_audio_externally: true,
+            live_format: None,
+            batch_model: None,
+            live_url: None,
         },
         ProviderConfig {
             id: "local-server".into(),
@@ -489,6 +539,9 @@ pub fn factory_presets() -> Vec<ProviderConfig> {
             api_key: None,
             model: "whisper-1".into(),
             sends_audio_externally: false,
+            live_format: None,
+            batch_model: None,
+            live_url: None,
         },
         ProviderConfig {
             id: "custom".into(),
@@ -498,6 +551,57 @@ pub fn factory_presets() -> Vec<ProviderConfig> {
             api_key: None,
             model: "".into(),
             sends_audio_externally: true,
+            live_format: None,
+            batch_model: None,
+            live_url: None,
+        },
+        ProviderConfig {
+            id: "openai-live".into(),
+            label: "OpenAI Realtime (live)".into(),
+            kind: ProviderKind::RemoteApi,
+            base_url: "https://api.openai.com/v1".into(),
+            api_key: None,
+            model: "gpt-live-transcribe".into(),
+            sends_audio_externally: true,
+            live_format: Some(LiveFormat::OpenAiRealtime),
+            batch_model: Some("gpt-4o-transcribe".into()),
+            live_url: None,
+        },
+        ProviderConfig {
+            id: "deepgram".into(),
+            label: "Deepgram Nova (live)".into(),
+            kind: ProviderKind::RemoteApi,
+            base_url: "https://api.deepgram.com".into(),
+            api_key: None,
+            model: "nova-3".into(),
+            sends_audio_externally: true,
+            live_format: Some(LiveFormat::Deepgram),
+            batch_model: None,
+            live_url: None,
+        },
+        ProviderConfig {
+            id: "elevenlabs".into(),
+            label: "ElevenLabs Scribe (live)".into(),
+            kind: ProviderKind::RemoteApi,
+            base_url: "https://api.elevenlabs.io".into(),
+            api_key: None,
+            model: "scribe_v2_realtime".into(),
+            sends_audio_externally: true,
+            live_format: Some(LiveFormat::ElevenLabs),
+            batch_model: Some("scribe_v2".into()),
+            live_url: None,
+        },
+        ProviderConfig {
+            id: "soniox".into(),
+            label: "Soniox (live)".into(),
+            kind: ProviderKind::RemoteApi,
+            base_url: "https://api.soniox.com".into(),
+            api_key: None,
+            model: "stt-rt-v6".into(),
+            sends_audio_externally: true,
+            live_format: Some(LiveFormat::Soniox),
+            batch_model: Some("stt-async-v5".into()),
+            live_url: None,
         },
     ]
 }
@@ -657,6 +761,45 @@ mod tests {
         let settings: Settings = serde_json::from_str(raw).unwrap();
         assert_eq!(settings.activation_mode, ActivationMode::Toggle);
         assert_eq!(settings.cancel_shortcut, "Escape");
+    }
+
+    /// Remote live provider config: `live_format` round-trips as snake_case and
+    /// old settings (no live fields) still load with `live_format = None`.
+    #[test]
+    fn provider_live_format_round_trips_and_defaults_to_none() {
+        let old = r#"{
+            "id": "groq",
+            "label": "Groq",
+            "base_url": "https://api.groq.com/openai/v1",
+            "api_key": null,
+            "model": "whisper-large-v3-turbo",
+            "sends_audio_externally": true
+        }"#;
+        let parsed: ProviderConfig = serde_json::from_str(old).unwrap();
+        assert_eq!(parsed.live_format, None);
+        assert_eq!(parsed.batch_model, None);
+        assert_eq!(parsed.live_url, None);
+
+        let live = ProviderConfig {
+            id: "deepgram".into(),
+            label: "Deepgram".into(),
+            kind: ProviderKind::RemoteApi,
+            base_url: "https://api.deepgram.com".into(),
+            api_key: None,
+            model: "nova-3".into(),
+            sends_audio_externally: true,
+            live_format: Some(LiveFormat::Deepgram),
+            batch_model: None,
+            live_url: None,
+        };
+        let json = serde_json::to_string(&live).unwrap();
+        assert!(json.contains(r#""live_format":"deepgram""#), "json: {json}");
+        let parsed: ProviderConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.live_format, Some(LiveFormat::Deepgram));
+        let parsed: LiveFormat =
+            serde_json::from_str(&serde_json::to_string(&LiveFormat::OpenAiRealtime).unwrap())
+                .unwrap();
+        assert_eq!(parsed, LiveFormat::OpenAiRealtime);
     }
 
     /// The mode's serde values are snake_case ("toggle" / "push_to_talk").

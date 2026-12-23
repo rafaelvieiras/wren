@@ -102,8 +102,16 @@ ProviderConfig:
     credential_ref?     # reference to safely stored secret (NOT plaintext)
     default_model
     api_format          # openai_audio | custom_v1 | ...  (which adapter to use)
+    live_format?        # open_ai_realtime | deepgram | elevenlabs | soniox
+    batch_model?        # model used by the batch fallback when it differs
+    live_url?           # optional WebSocket endpoint override
     capabilities_override?  # optional, when provider doesn't expose discovery
 ```
+As shipped, `ProviderConfig` carries `live_format`, `batch_model` and
+`live_url`: with `live_format` set, `RemoteLiveTranscriber` owns the WebSocket
+session and the provider's batch fallback endpoint; without it, plain
+`RemoteApiTranscriber` serves the OpenAI-compatible `POST /audio/transcriptions`.
+See [ADR 0008](../decisions/0008-remote-live-websocket-adapters.md).
 
 ### Factory Presets (Initial Suggestion, User-Editable)
 
@@ -113,6 +121,10 @@ ProviderConfig:
 | `openai` | remote_api | `https://api.openai.com/v1` | Whisper / gpt-4o-transcribe |
 | `local-server` | local_server | `http://localhost:PORT/v1` | whisper.cpp-server, faster-whisper, etc. |
 | `custom` | remote_api | *(user-editable)* | any OpenAI-compatible endpoint |
+| `openai-live` | remote_api (live) | `https://api.openai.com/v1` | OpenAI Realtime, `gpt-live-transcribe` (batch `gpt-4o-transcribe`) |
+| `deepgram` | remote_api (live) | `https://api.deepgram.com` | Deepgram Nova-3, live + batch `/v1/listen` |
+| `elevenlabs` | remote_api (live) | `https://api.elevenlabs.io` | Scribe realtime, `scribe_v2_realtime` (batch `scribe_v2`) |
+| `soniox` | remote_api (live) | `https://api.soniox.com` | Soniox `stt-rt-v6` (batch `stt-async-v5`, files + poll) |
 
 > The presets are just a starting point. Users can edit `endpoint`/`model` and create their own providers.
 
@@ -165,5 +177,8 @@ Every `Transcriber` adapter, regardless of kind, must pass the **same contract s
 8. **Live:** `finalize` with no audio is not fatal.
 9. **Live fallback:** a stream that errors or yields empty text makes the core transcribe the whole clip in batch **exactly once**.
 10. **Batch-only adapters:** `capabilities().live == false` ⇒ `start_stream` returns a typed unsupported error (`PortError::LiveUnsupported`), never a panic.
+11. **Remote live:** a session authenticates with the provider's header, maps partials into `{ committed, tentative }`, and `finalize` returns the provider's final transcript; `cancel` closes the socket (no billing left open).
+12. **Remote live fallback:** a stream that fails to connect/configure or closes before the final transcript makes the core call the adapter's batch path **exactly once** (the same audio, never both live and batch at the same time).
+13. **Privacy/cost records:** a remote live transcript sets `live: true` in history and telemetry; the local `estimated_cost_usd` is derived from the audio duration and the provider's per-minute list price (never sent anywhere).
 
 This ensures that switching providers is safe and predictable — the goal of decoupling.

@@ -11,6 +11,7 @@
   "meta.trimmed": "{{recorded}}s dictated → {{sent}}s sent",
   "meta.audio": "audio {{secs}}s",
   "meta.latency": "response {{ms}}ms",
+  "meta.live": "live",
   "card.retryTitle": "Transcribe again with the active provider",
   "card.retrying": "Resending…",
   "card.retry": "Resend",

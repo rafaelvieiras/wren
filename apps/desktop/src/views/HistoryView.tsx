@@ -77,6 +77,12 @@ function EntryMeta({ t }: { t: HistoryEntry }) {
           <span>{tr("meta.latency", { ms: t.latency_ms })}</span>
         </>
       )}
+      {t.status === "done" && t.live && (
+        <>
+          <Dot />
+          <span className="text-info">{tr("meta.live")}</span>
+        </>
+      )}
     </div>
   );
 }

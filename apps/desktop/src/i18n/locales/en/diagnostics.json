@@ -19,6 +19,8 @@
   "file.copy": "copy path",
   "telemetry.refreshTooltip": "Reload metrics",
   "telemetry.summary": "Last {{count}} sessions · memory = process RSS peak (local, never leaves your machine)",
+  "telemetry.live": "live",
+  "telemetry.cost": "est. ${{cost}}",
   "telemetry.loading": "Loading…",
   "telemetry.empty": "No sessions measured yet. Do a dictation and come back here."
 }
