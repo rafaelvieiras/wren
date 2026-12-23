@@ -1,0 +1,5 @@
+[env]
+# transcribe-cpp's C++ (std::filesystem) needs macOS 10.15; Rust's default
+# aarch64-apple-darwin target is 10.13. Align both toolchains (also used by
+# the release workflow).
+MACOSX_DEPLOYMENT_TARGET = "10.15"
