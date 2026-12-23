@@ -161,6 +161,15 @@ pub struct SessionMetrics {
     /// per minute and the adapter knows the list price. Never leaves the machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimated_cost_usd: Option<f64>,
+    /// Shortcut press (session start) → first progressively typed character.
+    /// `None` unless progressive typing actually typed something.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_commit_ms: Option<u64>,
+    /// Stop request → end of the final progressive delivery (remaining
+    /// committed text typed, or the single fallback delivery). `None` when no
+    /// progressive stream was active for the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_deliver_ms: Option<u64>,
 }
 
 /// Outcome of a history entry.
@@ -411,6 +420,12 @@ pub struct Settings {
     /// settings.json ⇒ `false` (keeps the previous behavior).
     #[serde(default)]
     pub restore_clipboard: bool,
+    /// Type the committed text into the focused window while the user speaks
+    /// (append-only synthetic typing). Only takes effect with a typing method
+    /// (`Type` / `Wtype`); paste methods keep the single delivery. Absent in
+    /// old settings.json ⇒ ON (the default).
+    #[serde(default = "default_progressive_typing")]
+    pub progressive_typing: bool,
     /// Start Wren together with the system (autostart). Absent in old
     /// settings.json ⇒ `false`. The composition layer reconciles the OS's state
     /// with this value at boot and on save (the autostart plugin is the
@@ -490,6 +505,10 @@ fn default_compress_pauses_over_ms() -> Option<u64> {
 }
 
 fn default_play_sounds() -> bool {
+    true
+}
+
+fn default_progressive_typing() -> bool {
     true
 }
 
@@ -686,6 +705,7 @@ impl Default for Settings {
             play_sounds: default_play_sounds(),
             paste_method: PasteMethod::default(),
             restore_clipboard: false,
+            progressive_typing: default_progressive_typing(),
             launch_at_login: false,
             log_level: LogLevel::default(),
             onboarding_completed: false,
@@ -977,6 +997,25 @@ mod tests {
         assert_eq!(learning.sessions_observed, 0);
         assert_eq!(learning.gl_failures, 0);
         assert!(!learning.skip_gl_probe);
+    }
+
+    /// Progressive typing defaults to ON for old settings.json files and for a
+    /// fresh install; an explicit false survives the round-trip.
+    #[test]
+    fn settings_progressive_typing_defaults_on_and_keeps_explicit_false() {
+        let raw = r#"{
+            "active_provider_id": "groq",
+            "providers": [],
+            "shortcut": "ctrl+shift+space",
+            "language": "pt"
+        }"#;
+        let old: Settings = serde_json::from_str(raw).unwrap();
+        assert!(old.progressive_typing);
+        assert!(Settings::default().progressive_typing);
+
+        let explicit: Settings =
+            serde_json::from_str(&raw.replace('}', r#", "progressive_typing": false }"#)).unwrap();
+        assert!(!explicit.progressive_typing);
     }
 }
 

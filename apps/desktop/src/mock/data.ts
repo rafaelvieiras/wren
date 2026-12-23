@@ -60,6 +60,7 @@ export const settings = {
   play_sounds: true,
   paste_method: "paste",
   restore_clipboard: false,
+  progressive_typing: true,
   launch_at_login: true,
   log_level: "info",
   // false so `npm run dev:mock` shows the onboarding wizard by default — the
@@ -300,6 +301,8 @@ export const metrics = [
     rss_peak_bytes: 148 * MB,
     live: true,
     estimated_cost_usd: 0.0012,
+    first_commit_ms: 780,
+    finish_deliver_ms: 190,
   },
   {
     created_at_ms: now - 22 * min,

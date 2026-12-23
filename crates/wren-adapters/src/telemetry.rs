@@ -23,7 +23,10 @@ pub struct JsonlTelemetryStore {
 
 impl JsonlTelemetryStore {
     pub fn new(path: PathBuf) -> Self {
-        JsonlTelemetryStore { path, lock: Mutex::new(()) }
+        JsonlTelemetryStore {
+            path,
+            lock: Mutex::new(()),
+        }
     }
 
     pub fn at_default_location() -> Self {
@@ -78,15 +81,24 @@ impl Telemetry for JsonlTelemetryStore {
             .estimated_cost_usd
             .map(|c| format!(" est_cost=${c:.4}"))
             .unwrap_or_default();
+        let progressive = match (metrics.first_commit_ms, metrics.finish_deliver_ms) {
+            (Some(first), Some(finish)) => {
+                format!(" first_commit={first}ms finish_deliver={finish}ms")
+            }
+            (Some(first), None) => format!(" first_commit={first}ms"),
+            (None, Some(finish)) => format!(" finish_deliver={finish}ms"),
+            (None, None) => String::new(),
+        };
         log::info!(
             target: "wren::telemetry",
-            "session {:?}{}: total={}ms [{}] rss_peak={}{}",
+            "session {:?}{}: total={}ms [{}] rss_peak={}{}{}",
             metrics.outcome,
             mode,
             metrics.total_ms,
             breakdown.join(" "),
             metrics.rss_peak_bytes.map(fmt_bytes).unwrap_or_else(|| "n/a".into()),
             cost,
+            progressive,
         );
         if let Err(e) = self.append(metrics) {
             log::warn!(target: "wren::telemetry", "could not persist metrics: {e}");
@@ -147,6 +159,8 @@ mod tests {
             rss_peak_bytes: Some(150 * 1024 * 1024),
             live: false,
             estimated_cost_usd: None,
+            first_commit_ms: None,
+            finish_deliver_ms: None,
         }
     }
 

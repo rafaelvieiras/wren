@@ -44,6 +44,8 @@ export interface Settings {
   play_sounds: boolean;
   paste_method: PasteMethod;
   restore_clipboard: boolean;
+  /** Type committed text progressively while speaking (Type/Wtype only). */
+  progressive_typing: boolean;
   launch_at_login: boolean;
   /** Minimum severity captured by the local logger. Default: "info". */
   log_level: LogLevel;
@@ -110,6 +112,10 @@ export interface SessionMetrics {
   live?: boolean;
   /** Local estimate in USD when the provider bills per minute. */
   estimated_cost_usd?: number | null;
+  /** Session start -> first progressively typed character (ms). */
+  first_commit_ms?: number | null;
+  /** Stop request -> end of final progressive delivery (ms). */
+  finish_deliver_ms?: number | null;
 }
 
 export interface HistoryEntry {

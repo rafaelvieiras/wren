@@ -12,7 +12,7 @@ use crate::domain::{
 };
 use crate::ports::{
     AudioSource, AudioTap, Clock, Feedback, HistoryStore, LiveStream, PortError, RecordingStore,
-    Telemetry, TextSink, Transcriber, Vad,
+    Telemetry, TextSink, TextStream, Transcriber, Vad,
 };
 
 /// Minimum speech to be worth sending (doc 08 §3): below this it is almost
@@ -41,6 +41,188 @@ impl AudioTap for ChannelTap {
     }
 }
 
+/// Append-only progressive typing state, shared by the live feeder (which
+/// types committed growth while the user speaks) and the stop path (which
+/// finishes the remainder or falls back to a single delivery).
+struct Progressive {
+    stream: Arc<dyn TextStream>,
+    state: Mutex<ProgressiveState>,
+    /// Set on Escape, on a failed/shrinking prefix, focus loss, or a typing
+    /// error — no commit is attempted after this, even if one races.
+    halted: AtomicBool,
+    session_start_ms: u64,
+    clock: Arc<dyn Clock>,
+}
+
+struct ProgressiveState {
+    active: bool,
+    typed: String,
+    first_commit_ms: Option<u64>,
+    commit_timings: Vec<StageTiming>,
+}
+
+/// What `Progressive::settle` hands back to the delivery stage at the stop.
+struct ProgressiveSettle {
+    /// One `Stage::Deliver` entry per progressive commit (the per-commit split).
+    commit_timings: Vec<StageTiming>,
+    first_commit_ms: Option<u64>,
+    /// Non-empty text still to deliver through `TextSink::deliver` (fallback
+    /// remainder, or the full text when nothing progressive was typed).
+    fallback: Option<String>,
+}
+
+impl Progressive {
+    fn new(stream: Arc<dyn TextStream>, clock: Arc<dyn Clock>, session_start_ms: u64) -> Self {
+        Progressive {
+            stream,
+            state: Mutex::new(ProgressiveState {
+                active: true,
+                typed: String::new(),
+                first_commit_ms: None,
+                commit_timings: Vec::new(),
+            }),
+            halted: AtomicBool::new(false),
+            session_start_ms,
+            clock,
+        }
+    }
+
+    /// Feeds the engine's committed prefix: types only the new suffix, never
+    /// the tentative tail. A prefix that does not start with what was already
+    /// typed halts progressive mode (the stop path falls back).
+    fn observe_committed(&self, committed: &str) {
+        if self.halted.load(Ordering::SeqCst) {
+            return;
+        }
+        let delta = {
+            let mut state = self.state.lock().unwrap();
+            if !state.active || self.halted.load(Ordering::SeqCst) {
+                return;
+            }
+            if !committed.starts_with(&state.typed) {
+                state.active = false;
+                drop(state);
+                self.halted.store(true, Ordering::SeqCst);
+                self.stream.abort();
+                return;
+            }
+            if committed.len() <= state.typed.len() {
+                return;
+            }
+            committed[state.typed.len()..].to_string()
+        };
+        let _ = self.commit_delta(&delta);
+    }
+
+    fn commit_delta(&self, delta: &str) -> Result<(), PortError> {
+        if self.halted.load(Ordering::SeqCst) {
+            return Err(PortError::Other("progressive typing halted".into()));
+        }
+        let started = self.clock.now_ms();
+        let result = self.stream.commit(delta);
+        let elapsed = self.clock.now_ms().saturating_sub(started);
+        match result {
+            Ok(()) => {
+                let mut state = self.state.lock().unwrap();
+                if !state.active || self.halted.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                state.typed.push_str(delta);
+                if state.first_commit_ms.is_none() {
+                    state.first_commit_ms =
+                        Some(self.clock.now_ms().saturating_sub(self.session_start_ms));
+                }
+                state.commit_timings.push(StageTiming {
+                    stage: Stage::Deliver,
+                    duration_ms: elapsed,
+                    audio_bytes: None,
+                });
+                Ok(())
+            }
+            Err(e) => {
+                self.state.lock().unwrap().active = false;
+                self.halted.store(true, Ordering::SeqCst);
+                self.stream.abort();
+                Err(e)
+            }
+        }
+    }
+
+    /// Stop progressive typing now (Escape or early discard). The text already
+    /// typed cannot be removed; no later commit types anything.
+    fn abort(&self) {
+        self.halted.store(true, Ordering::SeqCst);
+        self.state.lock().unwrap().active = false;
+        self.stream.abort();
+    }
+
+    /// At the stop, after the final transcript is known: type the committed
+    /// remainder through the stream if the prefix still agrees; otherwise
+    /// return the untyped text for a single `TextSink::deliver`. Never types
+    /// tentative text, never backspaces and never retypes a typed prefix.
+    fn settle(&self, final_text: &str) -> ProgressiveSettle {
+        let active = {
+            let state = self.state.lock().unwrap();
+            state.active && !self.halted.load(Ordering::SeqCst)
+        };
+        let mut progressive_ok = false;
+        if active {
+            let typed = self.state.lock().unwrap().typed.clone();
+            if final_text.starts_with(&typed) {
+                let delta = final_text[typed.len()..].to_string();
+                let committed = if delta.is_empty() {
+                    true
+                } else {
+                    self.commit_delta(&delta).is_ok()
+                };
+                if committed {
+                    let still_active = {
+                        let state = self.state.lock().unwrap();
+                        state.active && !self.halted.load(Ordering::SeqCst)
+                    };
+                    if still_active {
+                        self.stream.finish();
+                        progressive_ok = true;
+                    } else {
+                        self.stream.abort();
+                    }
+                }
+            } else {
+                self.state.lock().unwrap().active = false;
+                self.halted.store(true, Ordering::SeqCst);
+                self.stream.abort();
+            }
+        }
+
+        let (typed, first_commit_ms, commit_timings) = {
+            let state = self.state.lock().unwrap();
+            (
+                state.typed.clone(),
+                state.first_commit_ms,
+                state.commit_timings.clone(),
+            )
+        };
+        let fallback = if progressive_ok {
+            None
+        } else {
+            if active {
+                self.stream.abort();
+            }
+            let rest = if typed.is_empty() || !final_text.starts_with(&typed) {
+                final_text.to_string()
+            } else {
+                final_text[typed.len()..].to_string()
+            };
+            (!rest.is_empty()).then_some(rest)
+        };
+        ProgressiveSettle {
+            commit_timings,
+            first_commit_ms,
+            fallback,
+        }
+    }
+}
+
 /// Feeder of a recording's live session: drains the tap channel into the
 /// stream on its own thread, so `feed()` (which decodes) never runs on the
 /// capture thread. Dropping it stops the thread without waiting (Escape must
@@ -57,13 +239,14 @@ impl LiveFeeder {
         stream: Arc<dyn LiveStream>,
         rx: mpsc::Receiver<Vec<i16>>,
         sender: mpsc::SyncSender<Vec<i16>>,
+        progressive: Option<Arc<Progressive>>,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = stop.clone();
         let stream_thread = stream.clone();
         let handle = std::thread::Builder::new()
             .name("wren-live-feed".into())
-            .spawn(move || feed_loop(rx, stream_thread, stop_thread))
+            .spawn(move || feed_loop(rx, stream_thread, stop_thread, progressive))
             .ok();
         LiveFeeder {
             stream,
@@ -93,16 +276,27 @@ impl Drop for LiveFeeder {
     }
 }
 
-fn feed_loop(rx: mpsc::Receiver<Vec<i16>>, stream: Arc<dyn LiveStream>, stop: Arc<AtomicBool>) {
+fn feed_loop(
+    rx: mpsc::Receiver<Vec<i16>>,
+    stream: Arc<dyn LiveStream>,
+    stop: Arc<AtomicBool>,
+    progressive: Option<Arc<Progressive>>,
+) {
+    let feed_and_observe = |block: &[i16]| {
+        stream.feed(block);
+        if let Some(progressive) = &progressive {
+            progressive.observe_committed(&stream.partial().committed);
+        }
+    };
     loop {
         match rx.recv_timeout(Duration::from_millis(10)) {
-            Ok(block) => stream.feed(&block),
+            Ok(block) => feed_and_observe(&block),
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if stop.load(Ordering::SeqCst) {
                     // Drain what is still queued so the tail loses nothing.
                     while let Ok(block) = rx.try_recv() {
-                        stream.feed(&block);
+                        feed_and_observe(&block);
                     }
                     break;
                 }
@@ -128,6 +322,12 @@ pub struct DictationService {
     live_stream: Mutex<Option<Arc<dyn LiveStream>>>,
     /// Feeder of the recording's tap (present only while recording live).
     live_feeder: Mutex<Option<LiveFeeder>>,
+    /// Append-only progressive typing stream of the current session (present
+    /// when the live path is open and the sink supports progressive typing).
+    progressive: Mutex<Option<Arc<Progressive>>>,
+    /// The same text stream, kept directly so `cancel()` can abort it even if
+    /// the stop path already took the `Progressive` state to settle.
+    text_stream: Mutex<Option<Arc<dyn TextStream>>>,
     /// The session's epoch. Increments when a cancellation happens during
     /// transcription: the thread hung on the network compares the epoch it
     /// captured when it returns and, if it diverged, discards the result (see
@@ -172,6 +372,8 @@ impl DictationService {
             state: Mutex::new(SessionState::Idle),
             live_stream: Mutex::new(None),
             live_feeder: Mutex::new(None),
+            progressive: Mutex::new(None),
+            text_stream: Mutex::new(None),
             epoch: AtomicU64::new(0),
         }
     }
@@ -230,6 +432,14 @@ impl DictationService {
         // feeding and cancel; while finalizing (Transcribing), a live socket
         // must not keep the microphone streaming after the user aborted.
         if previous != SessionState::Idle {
+            // Escape stops progressive typing at once: text already typed
+            // stays, the untyped remainder is discarded (no final delivery).
+            if let Some(progressive) = self.progressive.lock().unwrap().take() {
+                progressive.abort();
+            }
+            if let Some(text_stream) = self.text_stream.lock().unwrap().take() {
+                text_stream.abort();
+            }
             if let Some(mut feeder) = self.live_feeder.lock().unwrap().take() {
                 feeder.stop.store(true, Ordering::SeqCst);
                 feeder.sender.take();
@@ -266,23 +476,41 @@ impl DictationService {
         // bounded queue while the worker spawns/loads (0.4–0.7 s), so the first
         // word is not lost; the batch floor still sees the whole clip.
         if self.transcriber.capabilities().live {
+            let session_started_ms = self.clock.now_ms();
             let (tx, rx) = mpsc::sync_channel::<Vec<i16>>(LIVE_FEED_QUEUE);
             let tap: Arc<dyn AudioTap> = Arc::new(ChannelTap(tx.clone()));
             self.audio.start_with_tap(tap)?;
             // Opening the live session is best-effort: any failure keeps the
             // batch flow (the tap's channel is simply dropped).
-            let live = self
-                .transcriber
-                .start_stream(options)
-                .ok()
-                .map(|stream| LiveFeeder::spawn(stream, rx, tx));
+            let live = self.transcriber.start_stream(options).ok().map(|stream| {
+                // Progressive typing is opt-in per method/platform: the sink
+                // answers `ProgressiveUnsupported` for paste methods, the
+                // setting off, or a missing focus guard — the session then
+                // delivers once at the end, exactly as before.
+                let progressive = self.sink.start_stream().ok().map(|text_stream| {
+                    (
+                        Arc::new(Progressive::new(
+                            text_stream.clone(),
+                            self.clock.clone(),
+                            session_started_ms,
+                        )),
+                        text_stream,
+                    )
+                });
+                (
+                    LiveFeeder::spawn(stream, rx, tx, progressive.as_ref().map(|(p, _)| p.clone())),
+                    progressive,
+                )
+            });
             // Publish the live session and the Recording state together, under
             // the state lock, so a late-finishing previous session cannot clear
             // this one's stream (see `finish`).
             let mut state = self.state.lock().unwrap();
-            if let Some(feeder) = live {
+            if let Some((feeder, progressive)) = live {
                 *self.live_stream.lock().unwrap() = Some(feeder.stream.clone());
                 *self.live_feeder.lock().unwrap() = Some(feeder);
+                *self.progressive.lock().unwrap() = progressive.as_ref().map(|(p, _)| p.clone());
+                *self.text_stream.lock().unwrap() = progressive.map(|(_, ts)| ts);
             }
             *state = SessionState::Recording;
         } else {
@@ -314,8 +542,15 @@ impl DictationService {
         // no more levels arrive) until the VAD finishes, and only then shows the
         // processing. Covers the whole end-of-recording → delivery span.
         self.feedback.transcribing();
+        // Stop timestamp for `finish_deliver_ms`, only when progressive typing
+        // is actually open (non-progressive sessions pay no extra clock read).
+        let stop_ms = if self.progressive.lock().unwrap().is_some() {
+            Some(self.clock.now_ms())
+        } else {
+            None
+        };
 
-        let result = self.transcribe_and_deliver(options, my_epoch);
+        let result = self.transcribe_and_deliver(options, my_epoch, stop_ms);
 
         // Only resume the state if nobody cancelled/restarted midway: a cancel
         // during transcription already returned to Idle and emitted the feedback
@@ -332,6 +567,14 @@ impl DictationService {
             // clip): dropping it stops the feed thread — the tap is already
             // gone after `audio.stop()`.
             *self.live_feeder.lock().unwrap() = None;
+            // Close any progressive stream left open by an early return
+            // (discard, failure, empty clip) — no text may be typed later.
+            if let Some(progressive) = self.progressive.lock().unwrap().take() {
+                progressive.abort();
+            }
+            if let Some(text_stream) = self.text_stream.lock().unwrap().take() {
+                text_stream.abort();
+            }
             if let Err(err) = &result {
                 // A provider error does not crash the app: it becomes feedback (doc 02, inv. 7).
                 self.feedback.failed(&err.to_string());
@@ -344,6 +587,7 @@ impl DictationService {
         &self,
         options: &TranscriptionOptions,
         my_epoch: u64,
+        stop_ms: Option<u64>,
     ) -> Result<(), PortError> {
         // Local telemetry: measures each stage's wall-clock (via Clock) and
         // samples the process's RSS at the heavy points. Never leaves the machine.
@@ -391,6 +635,8 @@ impl DictationService {
                     rss_start,
                     rss_peak,
                     false,
+                    None,
+                    None,
                     None,
                 );
                 self.feedback.failed("no speech detected — nothing sent");
@@ -499,6 +745,8 @@ impl DictationService {
                 rss_peak,
                 false,
                 self.transcriber.estimated_cost_usd(clip.duration_ms),
+                None,
+                None,
             );
             return Ok(());
         }
@@ -527,6 +775,8 @@ impl DictationService {
                     rss_peak,
                     false,
                     None,
+                    None,
+                    None,
                 );
                 return Err(err);
             }
@@ -546,14 +796,68 @@ impl DictationService {
             self.recordings.delete(&path);
         }
 
-        // Stage: delivery to the focused app.
-        let t = self.clock.now_ms();
-        let deliver_result = self.sink.deliver(&transcript.text);
-        stages.push(StageTiming {
-            stage: Stage::Deliver,
-            duration_ms: self.clock.now_ms().saturating_sub(t),
-            audio_bytes: None,
-        });
+        // Stage: delivery to the focused app. With a progressive stream open,
+        // `settle` types the committed remainder (or leaves a fallback text):
+        // the per-commit `Stage::Deliver` entries were already collected, and
+        // only a remaining fallback runs the configured `sink.deliver` once.
+        let progressive = self.progressive.lock().unwrap().take();
+        let progressive_was_open = progressive.is_some();
+        let mut first_commit_ms = None;
+        let deliver_result = if let Some(progressive) = progressive {
+            let settle = progressive.settle(&transcript.text);
+            // Settled: drop the direct abort handle (cancel lost its window to
+            // stop typing; it has already marked the epoch if it raced).
+            let direct_stream = self.text_stream.lock().unwrap().take();
+            if self.epoch.load(Ordering::SeqCst) != my_epoch {
+                if let Some(text_stream) = direct_stream {
+                    text_stream.abort();
+                }
+                self.emit_metrics(
+                    SessionOutcome::Cancelled,
+                    String::new(),
+                    String::new(),
+                    recorded_duration_ms,
+                    clip.duration_ms,
+                    stages,
+                    rss_start,
+                    rss_peak,
+                    live_used,
+                    self.transcriber.estimated_cost_usd(clip.duration_ms),
+                    None,
+                    None,
+                );
+                return Ok(());
+            }
+            first_commit_ms = settle.first_commit_ms;
+            stages.extend(settle.commit_timings);
+            match settle.fallback {
+                Some(text) => {
+                    let t = self.clock.now_ms();
+                    let result = self.sink.deliver(&text);
+                    stages.push(StageTiming {
+                        stage: Stage::Deliver,
+                        duration_ms: self.clock.now_ms().saturating_sub(t),
+                        audio_bytes: None,
+                    });
+                    result
+                }
+                None => Ok(()),
+            }
+        } else {
+            let t = self.clock.now_ms();
+            let result = self.sink.deliver(&transcript.text);
+            stages.push(StageTiming {
+                stage: Stage::Deliver,
+                duration_ms: self.clock.now_ms().saturating_sub(t),
+                audio_bytes: None,
+            });
+            result
+        };
+        let finish_deliver_ms = if progressive_was_open {
+            stop_ms.map(|start| self.clock.now_ms().saturating_sub(start))
+        } else {
+            None
+        };
         rss_peak = max_rss(rss_peak, self.telemetry.sample_rss());
 
         // Record BEFORE propagating a delivery error: it already transcribed and
@@ -574,6 +878,8 @@ impl DictationService {
             rss_peak,
             live_used,
             self.transcriber.estimated_cost_usd(clip.duration_ms),
+            first_commit_ms,
+            finish_deliver_ms,
         );
 
         deliver_result?;
@@ -596,6 +902,8 @@ impl DictationService {
         rss_peak: Option<u64>,
         live: bool,
         estimated_cost_usd: Option<f64>,
+        first_commit_ms: Option<u64>,
+        finish_deliver_ms: Option<u64>,
     ) {
         let total_ms = stages.iter().map(|s| s.duration_ms).sum();
         self.telemetry.record(&SessionMetrics {
@@ -611,6 +919,8 @@ impl DictationService {
             rss_peak_bytes: rss_peak,
             live,
             estimated_cost_usd,
+            first_commit_ms,
+            finish_deliver_ms,
         });
     }
 
@@ -660,6 +970,8 @@ impl DictationService {
                     rss_peak,
                     false,
                     None,
+                    None,
+                    None,
                 );
                 return Err(err);
             }
@@ -685,6 +997,8 @@ impl DictationService {
             rss_peak,
             false,
             self.transcriber.estimated_cost_usd(clip.duration_ms),
+            None,
+            None,
         );
         Ok(transcript)
     }
@@ -861,6 +1175,9 @@ mod tests {
 
     struct FakeLiveStream {
         outcome: Mutex<FinalizeOutcome>,
+        /// When set, `partial()` returns this committed prefix (and a fixed
+        /// tentative tail) instead of deriving text from fed samples.
+        partial_committed: Mutex<Option<String>>,
         fed_samples: AtomicUsize,
         /// Set when `feed` is called after `cancel` (the contract says it must
         /// be a no-op; the fake records the violation instead of feeding).
@@ -873,9 +1190,13 @@ mod tests {
         entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     }
     impl FakeLiveStream {
+        fn set_committed(&self, committed: &str) {
+            *self.partial_committed.lock().unwrap() = Some(committed.to_string());
+        }
         fn new(outcome: FinalizeOutcome) -> Self {
             FakeLiveStream {
                 outcome: Mutex::new(outcome),
+                partial_committed: Mutex::new(None),
                 fed_samples: AtomicUsize::new(0),
                 fed_after_cancel: AtomicBool::new(false),
                 cancelled: AtomicBool::new(false),
@@ -894,6 +1215,12 @@ mod tests {
             self.fed_samples.fetch_add(samples.len(), Ordering::SeqCst);
         }
         fn partial(&self) -> Partial {
+            if let Some(committed) = self.partial_committed.lock().unwrap().clone() {
+                return Partial {
+                    committed,
+                    tentative: "tentative".into(),
+                };
+            }
             let n = self.fed_samples.load(Ordering::SeqCst);
             if n == 0 {
                 Partial::default()
@@ -1063,11 +1390,77 @@ mod tests {
     #[derive(Default)]
     struct FakeSink {
         delivered: Mutex<Vec<String>>,
+        progressive: AtomicBool,
+        streams: Mutex<Vec<Arc<FakeTextStream>>>,
+    }
+    impl FakeSink {
+        fn enable_progressive(&self) {
+            self.progressive.store(true, Ordering::SeqCst);
+        }
+        fn last_stream(&self) -> Arc<FakeTextStream> {
+            self.streams
+                .lock()
+                .unwrap()
+                .last()
+                .cloned()
+                .expect("start_stream was not called on the sink")
+        }
     }
     impl TextSink for FakeSink {
         fn deliver(&self, text: &str) -> Result<(), PortError> {
             self.delivered.lock().unwrap().push(text.to_string());
             Ok(())
+        }
+        fn start_stream(&self) -> Result<Arc<dyn TextStream>, PortError> {
+            if !self.progressive.load(Ordering::SeqCst) {
+                return Err(PortError::ProgressiveUnsupported);
+            }
+            let stream = Arc::new(FakeTextStream::default());
+            self.streams.lock().unwrap().push(stream.clone());
+            Ok(stream)
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeTextStream {
+        committed: Mutex<Vec<String>>,
+        typed: Mutex<String>,
+        finished: AtomicBool,
+        aborted: AtomicBool,
+        fail_commits: AtomicBool,
+        commits_after_close: AtomicUsize,
+    }
+    impl FakeTextStream {
+        fn set_fail_commits(&self) {
+            self.fail_commits.store(true, Ordering::SeqCst);
+        }
+        fn typed(&self) -> String {
+            self.typed.lock().unwrap().clone()
+        }
+        fn committed(&self) -> Vec<String> {
+            self.committed.lock().unwrap().clone()
+        }
+    }
+    impl TextStream for FakeTextStream {
+        fn commit(&self, delta: &str) -> Result<(), PortError> {
+            if self.finished.load(Ordering::SeqCst) || self.aborted.load(Ordering::SeqCst) {
+                self.commits_after_close.fetch_add(1, Ordering::SeqCst);
+                return Ok(());
+            }
+            if self.fail_commits.load(Ordering::SeqCst) {
+                return Err(PortError::DeliveryFailed(
+                    "focused window changed; progressive typing stopped".into(),
+                ));
+            }
+            self.committed.lock().unwrap().push(delta.to_string());
+            self.typed.lock().unwrap().push_str(delta);
+            Ok(())
+        }
+        fn finish(&self) {
+            self.finished.store(true, Ordering::SeqCst);
+        }
+        fn abort(&self) {
+            self.aborted.store(true, Ordering::SeqCst);
         }
     }
 
@@ -1887,5 +2280,201 @@ mod tests {
         let stages: Vec<Stage> = records[0].stages.iter().map(|s| s.stage).collect();
         assert!(stages.contains(&Stage::LiveTail));
         assert!(!stages.contains(&Stage::Transcribe));
+    }
+
+    // ---- Progressive typing contract (issue #25) ----
+
+    /// Committed growth is typed while the user speaks (tentative never is);
+    /// the stop types only the remaining committed suffix and finishes, with no
+    /// second `deliver` call.
+    #[test]
+    fn progressive_typing_types_committed_while_recording_and_finishes_remainder() {
+        let h = service_with("olá mundo", false, VadMode::Passthrough, true);
+        h.sink.enable_progressive();
+        let opts = TranscriptionOptions::default();
+
+        h.svc.toggle(&opts).unwrap();
+        let live = h.transcriber.last_stream();
+        let text_stream = h.sink.last_stream();
+        live.set_committed("olá");
+        h.audio.push_tap(&[5i16; 160]);
+        assert!(
+            wait_until(2000, || text_stream.typed() == "olá"),
+            "committed prefix must be typed while recording"
+        );
+        assert!(h.sink.delivered.lock().unwrap().is_empty());
+        assert_eq!(text_stream.committed(), vec!["olá"]);
+
+        h.svc.toggle(&opts).unwrap();
+        assert_eq!(text_stream.typed(), "olá mundo");
+        assert_eq!(text_stream.committed(), vec!["olá", " mundo"]);
+        assert!(text_stream.finished.load(Ordering::SeqCst));
+        assert!(
+            h.sink.delivered.lock().unwrap().is_empty(),
+            "a fully typed session must not deliver again"
+        );
+        let saved = h.history.saved.lock().unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].text, "olá mundo");
+
+        let records = h.telemetry.records.lock().unwrap();
+        assert_eq!(records.len(), 1);
+        let m = &records[0];
+        assert_eq!(m.outcome, SessionOutcome::Delivered);
+        assert!(m.live);
+        assert!(m.first_commit_ms.is_some());
+        assert!(m.finish_deliver_ms.is_some());
+        let stages: Vec<Stage> = m.stages.iter().map(|s| s.stage).collect();
+        assert_eq!(
+            stages,
+            vec![
+                Stage::CaptureStop,
+                Stage::Vad,
+                Stage::PersistAudio,
+                Stage::LiveTail,
+                Stage::Deliver,
+                Stage::Deliver,
+            ],
+            "each progressive commit is a Stage::Deliver split"
+        );
+        assert_eq!(text_stream.commits_after_close.load(Ordering::SeqCst), 0);
+    }
+
+    /// A shrinking committed prefix does not backspace or retype: progressive
+    /// mode stops and the stop delivers the remaining text once.
+    #[test]
+    fn progressive_shrinking_prefix_halts_and_falls_back_without_backspace() {
+        let h = service_with("olá mundo", false, VadMode::Passthrough, true);
+        h.sink.enable_progressive();
+        let opts = TranscriptionOptions::default();
+
+        h.svc.toggle(&opts).unwrap();
+        let live = h.transcriber.last_stream();
+        let text_stream = h.sink.last_stream();
+        live.set_committed("olá");
+        h.audio.push_tap(&[5i16; 160]);
+        assert!(wait_until(2000, || text_stream.typed() == "olá"));
+
+        live.set_committed("ol");
+        h.audio.push_tap(&[5i16; 160]);
+        assert!(wait_until(2000, || text_stream
+            .aborted
+            .load(Ordering::SeqCst)));
+        assert_eq!(
+            text_stream.typed(),
+            "olá",
+            "the already-typed text must never be backspaced"
+        );
+
+        h.svc.toggle(&opts).unwrap();
+        assert_eq!(text_stream.typed(), "olá");
+        assert_eq!(
+            h.sink.delivered.lock().unwrap().as_slice(),
+            [" mundo"],
+            "only the untyped remainder is delivered once"
+        );
+        let records = h.telemetry.records.lock().unwrap();
+        assert_eq!(records[0].outcome, SessionOutcome::Delivered);
+        assert!(records[0].first_commit_ms.is_some());
+        assert!(records[0].finish_deliver_ms.is_some());
+    }
+
+    /// Focus loss on a commit aborts progressive mode before anything is
+    /// typed; the stop falls back to one configured `deliver` of the full text.
+    #[test]
+    fn progressive_focus_loss_falls_back_to_one_full_delivery() {
+        let h = service_with("olá mundo", false, VadMode::Passthrough, true);
+        h.sink.enable_progressive();
+        let opts = TranscriptionOptions::default();
+
+        h.svc.toggle(&opts).unwrap();
+        let live = h.transcriber.last_stream();
+        let text_stream = h.sink.last_stream();
+        text_stream.set_fail_commits();
+        live.set_committed("olá");
+        h.audio.push_tap(&[5i16; 160]);
+        assert!(wait_until(2000, || text_stream
+            .aborted
+            .load(Ordering::SeqCst)));
+        assert_eq!(text_stream.typed(), "");
+
+        h.svc.toggle(&opts).unwrap();
+        assert_eq!(
+            h.sink.delivered.lock().unwrap().as_slice(),
+            ["olá mundo"],
+            "fallback is one delivery of the full text when nothing was typed"
+        );
+        let records = h.telemetry.records.lock().unwrap();
+        assert_eq!(records[0].outcome, SessionOutcome::Delivered);
+        assert!(records[0].first_commit_ms.is_none());
+        assert!(records[0].finish_deliver_ms.is_some());
+    }
+
+    /// Escape stops progressive typing at once; typed text stays, the rest is
+    /// never typed or delivered.
+    #[test]
+    fn cancel_stops_progressive_typing_and_discards_rest() {
+        let h = service_with("olá mundo", false, VadMode::Passthrough, true);
+        h.sink.enable_progressive();
+        let opts = TranscriptionOptions::default();
+
+        h.svc.toggle(&opts).unwrap();
+        let live = h.transcriber.last_stream();
+        let text_stream = h.sink.last_stream();
+        live.set_committed("olá");
+        h.audio.push_tap(&[5i16; 160]);
+        assert!(wait_until(2000, || text_stream.typed() == "olá"));
+
+        h.svc.cancel();
+        assert!(text_stream.aborted.load(Ordering::SeqCst));
+        live.set_committed("olá mundo");
+        h.audio.push_tap(&[5i16; 160]);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(text_stream.typed(), "olá");
+        assert_eq!(text_stream.committed(), vec!["olá"]);
+        assert!(h.sink.delivered.lock().unwrap().is_empty());
+        assert_eq!(h.svc.state(), SessionState::Idle);
+    }
+
+    /// A live stream that fails its finalize still falls back to batch once,
+    /// and progressive typing continues with the batch text remainder.
+    #[test]
+    fn progressive_continues_with_batch_fallback_text() {
+        let h = service_with("batch text", false, VadMode::Passthrough, true);
+        h.sink.enable_progressive();
+        h.transcriber.set_outcome(FinalizeOutcome::Fail);
+        let opts = TranscriptionOptions::default();
+
+        h.svc.toggle(&opts).unwrap();
+        let live = h.transcriber.last_stream();
+        let text_stream = h.sink.last_stream();
+        live.set_committed("batch ");
+        h.audio.push_tap(&[5i16; 160]);
+        assert!(wait_until(2000, || text_stream.typed() == "batch "));
+
+        h.svc.toggle(&opts).unwrap();
+        assert_eq!(h.transcriber.batch_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(text_stream.typed(), "batch text");
+        assert_eq!(text_stream.committed(), vec!["batch ", "text"]);
+        assert!(h.sink.delivered.lock().unwrap().is_empty());
+    }
+
+    /// VAD discard closes the progressive stream and never delivers anything.
+    #[test]
+    fn progressive_session_discarded_by_vad_aborts_without_delivery() {
+        let h = service_with("never", false, VadMode::NoSpeech, true);
+        h.sink.enable_progressive();
+        let opts = TranscriptionOptions::default();
+
+        h.svc.toggle(&opts).unwrap();
+        let text_stream = h.sink.last_stream();
+        h.svc.toggle(&opts).unwrap();
+        assert!(text_stream.aborted.load(Ordering::SeqCst));
+        assert!(h.sink.delivered.lock().unwrap().is_empty());
+        assert_eq!(h.svc.state(), SessionState::Idle);
+        let records = h.telemetry.records.lock().unwrap();
+        assert_eq!(records[0].outcome, SessionOutcome::DiscardedNoSpeech);
+        assert!(records[0].first_commit_ms.is_none());
+        assert!(records[0].finish_deliver_ms.is_none());
     }
 }

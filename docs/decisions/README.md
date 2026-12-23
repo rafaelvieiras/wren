@@ -26,3 +26,4 @@ For decisions that have **not** been made yet, see
 | [0006](./0006-unified-single-app.md) | Single Unified App, No Separate Editions | Accepted |
 | [0007](./0007-transcribe-cpp-streaming-engine.md) | Streaming Engine — transcribe-cpp with a keep-warm worker | Accepted |
 | [0008](./0008-remote-live-websocket-adapters.md) | Remote Live Transcription over WebSocket Sessions | Accepted |
+| [0009](./0009-progressive-typing-focused-window.md) | Progressive Typing into the Focused Window | Accepted |
