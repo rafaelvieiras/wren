@@ -41,5 +41,9 @@
   "advanced.gpuProbe.reset": "Redefinir",
   "onboarding.title": "Assistente de configuração",
   "onboarding.description": "Refaça o assistente de primeira execução (escolha do motor, atalho e um teste rápido) sem perder o resto das suas configurações.",
-  "onboarding.button": "Refazer assistente de configuração"
+  "onboarding.button": "Refazer assistente de configuração",
+  "delivery.progressiveTyping.label": "Digitar enquanto fala (progressivo)",
+  "delivery.progressiveTyping.info": "Com um provedor ao vivo, as palavras confirmadas são digitadas na janela focada enquanto você fala. Só o texto final é digitado — nunca a cauda que ainda muda.",
+  "delivery.progressiveTyping.hint.enabled": "Digita cada palavra confirmada na janela focada; para se o foco mudar. Esc interrompe na hora.",
+  "delivery.progressiveTyping.hint.disabled": "Só disponível com os métodos Digitar ou Digitar no Wayland (wtype)."
 }

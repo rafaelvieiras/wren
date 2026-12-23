@@ -56,7 +56,8 @@ use_case PerformDictation:
     transcript = Transcriber.transcribe(audio, options)          # port  ◀── the provider
     if post_processing_enabled:
         transcript.text = PostProcessor.refine(transcript, prompt)  # port
-    TextSink.deliver(transcript.text)                            # port
+    # live: TextStream.commit(delta) as committed text grows, then deliver the remainder once
+    TextSink.deliver(transcript.text)                            # port (fallback / non-progressive)
     HistoryStore.save(transcript)                                # port
     Feedback.signal(completed)                                   # port
 ```
@@ -77,7 +78,7 @@ Each port gets one or more concrete implementations. They are pluggable and test
 | **`AudioSource`** | capture audio from the microphone | platform-specific capture adapter |
 | **`Vad`** *(optional)* | detect speech: gate + trim edges + compress internal pauses | earshot (pure Rust neural); Silero as optional alternative |
 | **`TextPostProcessor`** *(optional)* | refine text via LLM | OpenAI-compatible adapter |
-| **`TextSink`** | deliver text to the focused app | paste (Ctrl+V / Ctrl+Shift+V), type (dotool/xdotool/wtype), etc. |
+| **`TextSink`** | deliver text to the focused app (single `deliver` or progressive `TextStream`) | paste (Ctrl+V / Ctrl+Shift+V), type (enigo/wtype); see [Text Delivery](./text-delivery.md) |
 | **`HistoryStore`** | persist history (transcriptions and failures) | local database |
 | **`RecordingStore`** | preserve audio when transcription fails (safety net: dictation never lost; deleted after success/retry) | local WAV files |
 | **`SettingsStore`** | read/write configuration | local file |

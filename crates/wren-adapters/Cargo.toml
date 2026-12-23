@@ -29,3 +29,7 @@ tokio = { version = "1", features = ["rt", "sync", "time", "net", "macros"] }
 tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Focus guard for progressive typing (active window via _NET_ACTIVE_WINDOW).
+x11rb = "0.13"
+

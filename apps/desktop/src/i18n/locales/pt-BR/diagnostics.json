@@ -22,5 +22,7 @@
   "telemetry.live": "ao vivo",
   "telemetry.cost": "est. ${{cost}}",
   "telemetry.loading": "Carregando…",
-  "telemetry.empty": "Nenhuma sessão medida ainda. Faça um ditado e volte aqui."
+  "telemetry.empty": "Nenhuma sessão medida ainda. Faça um ditado e volte aqui.",
+  "telemetry.firstCommit": "1º commit {{ms}} ms",
+  "telemetry.finishDeliver": "entrega final {{ms}} ms"
 }

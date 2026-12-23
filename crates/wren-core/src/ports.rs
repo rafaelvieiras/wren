@@ -26,6 +26,11 @@ pub enum PortError {
     /// Returned by `Transcriber::start_stream` — typed, never a panic.
     #[error("the active provider does not support live transcription")]
     LiveUnsupported,
+    /// The sink cannot type progressively with the current delivery method
+    /// (paste/Ctrl+Shift+V, or no observable focused window). Returned by
+    /// `TextSink::start_stream` — typed, never a panic.
+    #[error("progressive typing is not available for this delivery method")]
+    ProgressiveUnsupported,
     #[error("{0}")]
     Other(String),
 }
@@ -107,6 +112,31 @@ pub trait Vad: Send + Sync {
 /// Delivers the text to the focused app (paste/type).
 pub trait TextSink: Send + Sync {
     fn deliver(&self, text: &str) -> Result<(), PortError>;
+
+    /// Opens an append-only progressive typing stream when the configured
+    /// method allows it (`Type` / `Wtype` and the setting enabled). The focused
+    /// window is captured at session start; the default answers with a typed
+    /// `PortError::ProgressiveUnsupported`, so paste methods keep the single
+    /// `deliver` path.
+    fn start_stream(&self) -> Result<Arc<dyn TextStream>, PortError> {
+        Err(PortError::ProgressiveUnsupported)
+    }
+}
+
+/// An append-only typing session into the window focused at `begin`. The core
+/// calls `commit` with the growth of the engine's `committed` prefix only —
+/// never with `tentative` text and never with an already-typed prefix.
+pub trait TextStream: Send + Sync {
+    /// Types `delta` (the suffix not yet typed). A sink that lost the captured
+    /// focus or failed mid-typing returns an error and types nothing further;
+    /// it never backspaces or retypes.
+    fn commit(&self, delta: &str) -> Result<(), PortError>;
+    /// Closes the stream cleanly. Idempotent; a `commit` after `finish` or
+    /// `abort` is a no-op.
+    fn finish(&self);
+    /// Stops progressive typing immediately (Escape). Idempotent; a `commit`
+    /// after `finish` or `abort` is a no-op.
+    fn abort(&self);
 }
 
 /// History persistence (transcriptions and failures with preserved audio).

@@ -307,6 +307,21 @@ function MetricCard({ m }: { m: SessionMetrics }) {
         </div>
       )}
 
+      {(m.first_commit_ms != null || m.finish_deliver_ms != null) && (
+        <div className="mt-2 flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-muted-foreground tabular-nums">
+          {m.first_commit_ms != null && (
+            <span>
+              {t("telemetry.firstCommit", { ms: m.first_commit_ms })}
+            </span>
+          )}
+          {m.finish_deliver_ms != null && (
+            <span>
+              {t("telemetry.finishDeliver", { ms: m.finish_deliver_ms })}
+            </span>
+          )}
+        </div>
+      )}
+
       {m.stages.length > 0 && (
         <div className="mt-2 flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-muted-foreground tabular-nums">
           {m.stages.map((s, j) => (

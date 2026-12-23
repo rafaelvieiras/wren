@@ -41,5 +41,9 @@
   "advanced.gpuProbe.reset": "Reset",
   "onboarding.title": "Setup wizard",
   "onboarding.description": "Redo the first-run wizard (engine choice, shortcut, and a quick test) without losing your other settings.",
-  "onboarding.button": "Redo setup wizard"
+  "onboarding.button": "Redo setup wizard",
+  "delivery.progressiveTyping.label": "Type while you speak (progressive)",
+  "delivery.progressiveTyping.info": "With a live provider, the committed words are typed into the focused window while you speak. Only text that is final is typed — never the changing tail.",
+  "delivery.progressiveTyping.hint.enabled": "Types each committed word into the focused window; stops if focus moves. Escape stops typing at once.",
+  "delivery.progressiveTyping.hint.disabled": "Only available with the Type or Type on Wayland (wtype) methods."
 }

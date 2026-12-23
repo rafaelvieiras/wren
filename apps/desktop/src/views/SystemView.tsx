@@ -110,6 +110,9 @@ export default function SystemView() {
   const usesClipboard =
     settings.paste_method === "paste" ||
     settings.paste_method === "ctrl_shift_v";
+  // Progressive typing requires synthetic typing (Type / Wtype).
+  const isTypingMethod =
+    settings.paste_method === "type" || settings.paste_method === "wtype";
   const activeHintKey = PASTE_METHODS.find(
     (m) => m.value === settings.paste_method,
   )?.hintKey;
@@ -163,6 +166,29 @@ export default function SystemView() {
                 checked={usesClipboard && settings.restore_clipboard}
                 disabled={!usesClipboard}
                 onCheckedChange={(on) => setField("restore_clipboard", on)}
+              />
+            }
+          />
+
+          <SettingRow
+            className="mt-4 border-t border-border pt-4"
+            disabled={!isTypingMethod}
+            label={
+              <span className="inline-flex items-center gap-1.5">
+                {t("delivery.progressiveTyping.label")}
+                <InfoHint label={t("delivery.progressiveTyping.info")} />
+              </span>
+            }
+            hint={
+              isTypingMethod
+                ? t("delivery.progressiveTyping.hint.enabled")
+                : t("delivery.progressiveTyping.hint.disabled")
+            }
+            control={
+              <Switch
+                checked={isTypingMethod && settings.progressive_typing}
+                disabled={!isTypingMethod}
+                onCheckedChange={(on) => setField("progressive_typing", on)}
               />
             }
           />

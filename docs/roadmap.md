@@ -50,7 +50,7 @@ See [the embedded-engine decision](./decisions/0003-embedded-engine-over-local-s
 - **Configuration-driven provider registry** (presets + custom endpoints).
 - **Support for third-party local servers** — because the cloud adapter and `localhost` adapter are the **same code** (only the `endpoint` differs), pointing Wren to an OpenAI-compatible server the user already runs (faster-whisper, `whisper.cpp-server`, LocalAI, etc.) **comes for free here**. This is the offline path for technical users; the embedded engine (Phase 2) is the offline path for non-technical users.
 - Toggle **and** push-to-talk; cancellation.
-- Robust text injection (paste/type) with correct accents and Portuguese characters. ✅ Delivered: `PasteMethod` = paste (Ctrl+V, default), Ctrl+Shift+V (terminals), type (enigo) and wtype (Wayland); plus `restore_clipboard` setting (restore the previous clipboard after pasting, opt-in).
+- Robust text injection (paste/type) with correct accents and Portuguese characters. ✅ Delivered: `PasteMethod` = paste (Ctrl+V, default), Ctrl+Shift+V (terminals), type (enigo) and wtype (Wayland); plus `restore_clipboard` setting (restore the previous clipboard after pasting, opt-in). ✅ Progressive typing (`progressive_typing`, default ON): committed live text is typed into the focused window while speaking with `Type`/`Wtype`, guarded by focus/append-only checks; see [ADR 0009](./decisions/0009-progressive-typing-focused-window.md).
 - Local history + persisted settings.
 - Minimal configuration UI (active provider, hotkey, language, microphone).
 - Discrete feedback (sound/overlay). Sound: ✅ Delivered (synthesized tones for start/end/error via `ToneFeedback`, `play_sounds` toggle).
@@ -90,7 +90,7 @@ See [the embedded-engine decision](./decisions/0003-embedded-engine-over-local-s
 - **LLM post-processing** (`TextPostProcessor` port already designed): fix terms, punctuation, formatting; OpenAI-compatible providers, including local LLMs (Ollama).
 - **Context-aware post-processing profiles** — detect the focused app/window when the shortcut fires and apply formatting rules the user has created per destination (Twitter, WhatsApp, Obsidian, etc.). **Explicit opt-in**, disabled by default, 100% local. See [context-aware post-processing](./design/context-aware-post-processing.md).
 - **Declarative fallback** across providers (local → cloud, etc.).
-- **Streaming** (real-time transcription) where the provider supports it.
+- **Streaming** (real-time transcription) where the provider supports it. ✅ Delivered: `LiveStream` port (#22), embedded `transcribe-cpp` engine (#23), remote WebSocket adapters (#24) and progressive typing into the focused window (#25).
 - Glossary/`custom_words`, correction dictionary, sound themes.
 
 ---

@@ -123,6 +123,7 @@ fn build_service(
         Arc::new(ClipboardPasteSink::with_config(
             settings.paste_method,
             settings.restore_clipboard,
+            settings.progressive_typing,
         )),
         history,
         recordings,

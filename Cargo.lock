@@ -6932,6 +6932,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "wren-core",
+ "x11rb",
 ]
 
 [[package]]
