@@ -111,8 +111,11 @@ jobs:
 
   macos:
     # Apple Silicon target (aarch64-apple-darwin). The embedded engine is
-    # CPU-only transcribe-cpp (no Metal/SDK features).
+    # CPU-only transcribe-cpp (no Metal/SDK features); its C++ std::filesystem
+    # use requires macOS 10.15+, aligned with Rust in .cargo/config.toml.
     runs-on: macos-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "10.15"
     steps:
       - uses: actions/checkout@v4
 
