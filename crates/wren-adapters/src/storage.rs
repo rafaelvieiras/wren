@@ -458,6 +458,7 @@ mod tests {
             latency_ms: 80,
             created_at_ms: 222,
             recorded_duration_ms: None,
+            live: false,
         };
         store.resolve(222, &transcript).unwrap();
 

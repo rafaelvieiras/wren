@@ -22,6 +22,12 @@ export interface ProviderConfig {
   sends_audio_externally: boolean;
   /** Absent/"openai" = OpenAI-compatible server; "embedded" = local engine. */
   kind?: string;
+  /** Remote live protocol; absent = batch-only OpenAI-compatible adapter. */
+  live_format?: string | null;
+  /** Model used by the batch fallback when it differs from the live model. */
+  batch_model?: string | null;
+  /** Full WebSocket URL override for the live session. */
+  live_url?: string | null;
 }
 
 export interface Settings {
@@ -100,6 +106,10 @@ export interface SessionMetrics {
   stages: StageTiming[];
   rss_start_bytes?: number;
   rss_peak_bytes?: number;
+  /** True when the session decoded live while the user spoke. */
+  live?: boolean;
+  /** Local estimate in USD when the provider bills per minute. */
+  estimated_cost_usd?: number | null;
 }
 
 export interface HistoryEntry {
@@ -113,6 +123,8 @@ export interface HistoryEntry {
   audio_path?: string | null;
   /** Dictated duration before pause compression (old rows: absent). */
   recorded_duration_ms?: number | null;
+  /** True when the text came from a live session (decoded while speaking). */
+  live?: boolean;
 }
 
 /** A model from the embedded catalog (mirrors `embedded_catalog`, camelCase). */

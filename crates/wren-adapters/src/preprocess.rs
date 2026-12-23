@@ -88,8 +88,8 @@ fn resample_to_16k(mono: &[i16], in_rate: u32) -> Vec<i16> {
 /// Stateful across arbitrary block sizes; trades the FFT's anti-alias quality
 /// for zero-latency incremental output while the user speaks (`normalize`
 /// stays the batch path).
-struct LinearResampler {
-    /// Input samples per output sample (`in_rate / TARGET_RATE`).
+pub struct LinearResampler {
+    /// Input samples per output sample (`in_rate / out_rate`).
     step: f64,
     /// Fractional position of the next output sample in `buf`.
     pos: f64,
@@ -97,7 +97,17 @@ struct LinearResampler {
 }
 
 impl LinearResampler {
-    fn push(&mut self, input: &[i16], out: &mut Vec<i16>) {
+    /// Creates a stateful linear-interpolation resampler. Callers skip
+    /// resampling when the input and output rates are equal.
+    pub fn new(in_rate: u32, out_rate: u32) -> Self {
+        LinearResampler {
+            step: in_rate as f64 / out_rate.max(1) as f64,
+            pos: 0.0,
+            buf: Vec::new(),
+        }
+    }
+
+    pub fn push(&mut self, input: &[i16], out: &mut Vec<i16>) {
         self.buf.extend(input.iter().map(|&s| s as f32));
         loop {
             let i = self.pos.floor() as usize;
@@ -139,11 +149,7 @@ impl LiveNormalizer {
         let resampler = if sample_rate == TARGET_RATE || sample_rate == 0 {
             None
         } else {
-            Some(LinearResampler {
-                step: sample_rate as f64 / TARGET_RATE as f64,
-                pos: 0.0,
-                buf: Vec::new(),
-            })
+            Some(LinearResampler::new(sample_rate, TARGET_RATE))
         };
         LiveNormalizer {
             channels,

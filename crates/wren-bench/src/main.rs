@@ -227,6 +227,9 @@ fn resolve_provider() -> Result<(ProviderConfig, String), String> {
                 api_key: None,
                 model: m,
                 sends_audio_externally: !local,
+                live_format: None,
+                batch_model: None,
+                live_url: None,
             }
         }
     };

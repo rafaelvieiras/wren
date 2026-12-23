@@ -13,6 +13,7 @@ import {
 import { SectionHeader } from "@/components/SectionHeader";
 import { Field } from "@/components/Field";
 import { EgressBadge } from "@/components/StatusBadge";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Card, CardContent } from "@/components/ui/card";
@@ -77,6 +78,7 @@ export default function ProviderView() {
     (p) => p.id === settings.active_provider_id,
   );
   const isEmbedded = active?.kind === "embedded";
+  const isLive = !!active?.live_format;
   const external = active ? egressIsExternal(active.base_url) : false;
   const presets = presetsQuery.data ?? [];
 
@@ -183,6 +185,18 @@ export default function ProviderView() {
             </>
           )}
 
+          {active && isLive && (
+            <>
+              <Separator />
+              <div className="flex items-start gap-2">
+                <Badge variant="info">{t("live.badge")}</Badge>
+                <p className="text-sm text-muted-foreground leading-relaxed">
+                  {t("live.note")}
+                </p>
+              </div>
+            </>
+          )}
+
           {active && !isEmbedded && (
             <ProviderFields
               key={active.id}
@@ -257,15 +271,25 @@ function ProviderFields({
   onPatch: (patch: Partial<ProviderConfig>) => void;
 }) {
   const { t } = useTranslation("provider");
+  const isLive = !!active.live_format;
   // A single models fetch: feeds both the dropdown AND the connection indicator.
-  const models = useModels(active.base_url, active.api_key);
+  // Live formats (Deepgram, Soniox, ElevenLabs) do not expose the
+  // OpenAI-compatible /models endpoint, so skip discovery for them.
+  const models = useModels(
+    isLive ? "" : active.base_url,
+    active.api_key,
+  );
 
   const endpointField = (
     <Field
       label={external ? t("endpoint.label.external") : t("endpoint.label.local")}
       htmlFor="provider-endpoint"
       hint={
-        external ? t("endpoint.hint.external") : t("endpoint.hint.local")
+        isLive
+          ? t("live.endpointHint")
+          : external
+            ? t("endpoint.hint.external")
+            : t("endpoint.hint.local")
       }
     >
       <Input
@@ -303,14 +327,14 @@ function ProviderFields({
 
       <Field
         label={t("model.label")}
-        labelAddon={<ConnectionIndicator models={models} />}
+        labelAddon={isLive ? undefined : <ConnectionIndicator models={models} />}
       >
         <ModelSelect
           models={models.data}
           isLoading={models.isLoading && models.fetchStatus !== "idle"}
           value={active.model}
           onChange={(model) => onPatch({ model })}
-          onRefresh={() => models.refetch()}
+          onRefresh={isLive ? undefined : () => models.refetch()}
         />
       </Field>
     </>
@@ -442,12 +466,12 @@ function ModelSelect({
   isLoading: boolean;
   value: string;
   onChange: (m: string) => void;
-  onRefresh: () => void;
+  onRefresh?: () => void;
 }) {
   const { t } = useTranslation("provider");
   const [typingOther, setTypingOther] = useState(false);
 
-  const refreshButton = (
+  const refreshButton = onRefresh ? (
     <Tooltip>
       <TooltipTrigger asChild>
         <Button
@@ -465,7 +489,7 @@ function ModelSelect({
       </TooltipTrigger>
       <TooltipContent>{t("model.refresh.tooltip")}</TooltipContent>
     </Tooltip>
-  );
+  ) : null;
 
   const hasList = !!models && models.length > 0;
 

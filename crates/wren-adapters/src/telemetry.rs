@@ -73,13 +73,20 @@ impl Telemetry for JsonlTelemetryStore {
             .iter()
             .map(|s| format!("{:?}={}ms", s.stage, s.duration_ms))
             .collect();
+        let mode = if metrics.live { " live" } else { "" };
+        let cost = metrics
+            .estimated_cost_usd
+            .map(|c| format!(" est_cost=${c:.4}"))
+            .unwrap_or_default();
         log::info!(
             target: "wren::telemetry",
-            "session {:?}: total={}ms [{}] rss_peak={}",
+            "session {:?}{}: total={}ms [{}] rss_peak={}{}",
             metrics.outcome,
+            mode,
             metrics.total_ms,
             breakdown.join(" "),
             metrics.rss_peak_bytes.map(fmt_bytes).unwrap_or_else(|| "n/a".into()),
+            cost,
         );
         if let Err(e) = self.append(metrics) {
             log::warn!(target: "wren::telemetry", "could not persist metrics: {e}");
@@ -138,6 +145,8 @@ mod tests {
             }],
             rss_start_bytes: Some(100 * 1024 * 1024),
             rss_peak_bytes: Some(150 * 1024 * 1024),
+            live: false,
+            estimated_cost_usd: None,
         }
     }
 

@@ -22,8 +22,8 @@ use wren_adapters::{
     init_logging, list_input_devices as adapter_list_input_devices,
     list_models as adapter_list_models, set_log_level, storage::default_data_dir,
     ClipboardPasteSink, CpalAudioSource, EarshotVad, JsonSettingsStore, JsonlHistoryStore,
-    JsonlTelemetryStore, LogBuffer, LogRecord, RemoteApiTranscriber, SystemClock, ToneFeedback,
-    WavRecordingStore,
+    JsonlTelemetryStore, LogBuffer, LogRecord, RemoteApiTranscriber, RemoteLiveTranscriber,
+    SystemClock, ToneFeedback, WavRecordingStore,
 };
 use wren_core::{
     egress_is_external, factory_presets, ActivationMode, CompositeFeedback, DictationService,
@@ -132,14 +132,21 @@ fn build_service(
     )))
 }
 
-/// Picks the `Transcriber` adapter based on the provider's `kind`. `RemoteApi`
-/// (cloud or third-party local server) uses the HTTP adapter; `Embedded` uses the
-/// local engine — only available in the offline edition (feature `embedded`).
+/// Picks the `Transcriber` adapter based on the provider's configuration:
+/// `RemoteApi` with a `live_format` uses the WebSocket live adapter (with the
+/// provider's batch endpoint as fallback), plain `RemoteApi` uses the
+/// OpenAI-compatible HTTP batch adapter, and `Embedded` uses the local engine.
 fn build_transcriber(
     provider: &ProviderConfig,
 ) -> Result<Arc<dyn wren_core::Transcriber>, PortError> {
     match provider.kind {
-        ProviderKind::RemoteApi => Ok(Arc::new(RemoteApiTranscriber::new(provider.clone())?)),
+        ProviderKind::RemoteApi => {
+            if provider.live_format.is_some() {
+                Ok(Arc::new(RemoteLiveTranscriber::new(provider.clone())?))
+            } else {
+                Ok(Arc::new(RemoteApiTranscriber::new(provider.clone())?))
+            }
+        }
         ProviderKind::Embedded => build_embedded_transcriber(&provider.model),
     }
 }

@@ -52,6 +52,12 @@ pub trait Transcriber: Send + Sync {
     ) -> Result<Arc<dyn LiveStream>, PortError> {
         Err(PortError::LiveUnsupported)
     }
+    /// Local estimate (USD) for transcribing `audio_ms` of audio with the
+    /// active provider/model. `None` when the adapter has no per-minute list
+    /// price. Used only for local telemetry; never sent anywhere.
+    fn estimated_cost_usd(&self, _audio_ms: u64) -> Option<f64> {
+        None
+    }
 }
 
 /// One live transcription session. Methods may be called from different

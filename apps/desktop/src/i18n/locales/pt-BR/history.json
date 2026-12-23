@@ -11,6 +11,7 @@
   "meta.trimmed": "{{recorded}}s ditados → {{sent}}s enviados",
   "meta.audio": "áudio {{secs}}s",
   "meta.latency": "resposta {{ms}}ms",
+  "meta.live": "ao vivo",
   "card.retryTitle": "Transcrever novamente com o provider ativo",
   "card.retrying": "Reenviando…",
   "card.retry": "Reenviar",

@@ -11,6 +11,7 @@ pub mod secrets;
 pub mod storage;
 pub mod telemetry;
 pub mod textsink_paste;
+pub mod transcriber_live;
 pub mod transcriber_remote;
 pub mod vad_earshot;
 
@@ -21,5 +22,6 @@ pub use secrets::{Backend, SecretStore};
 pub use storage::{JsonSettingsStore, JsonlHistoryStore, SystemClock, WavRecordingStore};
 pub use telemetry::JsonlTelemetryStore;
 pub use textsink_paste::ClipboardPasteSink;
+pub use transcriber_live::RemoteLiveTranscriber;
 pub use transcriber_remote::{list_models, RemoteApiTranscriber};
 pub use vad_earshot::EarshotVad;
