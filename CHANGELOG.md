@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-23
+### Added
+- **Live dictation** with two sources: the embedded engine now runs on
+  `transcribe-cpp` 0.6.0 (CPU default; Parakeet V3 batch and Nemotron 3.5
+  Streaming live, GGUF pinned by revision + SHA-256, keep-warm worker) and
+  remote WebSocket providers (OpenAI Realtime `gpt-live-transcribe`, Deepgram
+  Nova-3, ElevenLabs Scribe realtime, Soniox `stt-rt-v6`) with per-provider
+  batch fallback, presets, local cost estimates and live badges in History and
+  Diagnostics.
+- **Progressive typing** (`progressive_typing`, on by default): with the `Type`
+  or `Wtype` delivery method, committed live text is typed into the focused
+  window while you speak. Tentative text is never typed; a focus change or a
+  shrinking prefix stops progressive typing and falls back to a single delivery.
+  The `TextStream` port is append-only, and Diagnostics shows `first_commit_ms`
+  and `finish_deliver_ms` (plus a per-commit `Deliver` split).
+- New live provider presets (`openai-live`, `deepgram`, `elevenlabs`,
+  `soniox`) and provider fields `live_format`, `batch_model`, `live_url`.
+- ADRs 0007 (transcribe-cpp streaming engine), 0008 (remote live WebSocket
+  adapters) and 0009 (progressive typing); `docs/architecture/text-delivery.md`.
+
+### Changed
+- The embedded worker speaks a framed JSONL protocol, keeps the model warm for
+  60 s after the last session and no longer links ONNX Runtime, so the
+  Windows release workarounds (Developer Mode symlink + `release/build/{examples,deps}`)
+  are gone. Linux release builds install `cmake`.
+- Provider API keys remain in the OS credential store; live providers show a
+  streaming privacy note and skip the OpenAI-compatible `/models` discovery.
+
+### Fixed
+- `Cancel` (Escape) ends the live provider stream and the progressive typing
+  stream immediately, discarding untyped text and skipping batch fallback when
+  the session was already cancelled.
+- An empty or failed live finalize falls back to batch exactly once.
+
 ## [0.3.1] - 2026-12-07
 ### Changed
 - The installed executable is now `wren` instead of `wren-desktop`, so the
