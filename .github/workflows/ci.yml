@@ -111,5 +111,15 @@ jobs:
         working-directory: apps/desktop
         run: npm run build
 
-      - name: Rust check (all targets)
+      # On macOS, tauri.macos.conf.json turns on `macOSPrivateApi` and the
+      # Tauri build script requires the matching `tauri/macos-private-api`
+      # feature (the target-specific Cargo.toml entry alone is not seen by
+      # plain `cargo check`). Tauri CLI adds it on release builds; pass it
+      # explicitly here so the PR check matches the release behaviour.
+      - name: Rust check (all targets, Linux/Windows)
+        if: runner.os != 'macOS'
         run: cargo check --workspace --all-targets
+
+      - name: Rust check (all targets, macOS private API)
+        if: runner.os == 'macOS'
+        run: cargo check -p wren --all-targets --features tauri/macos-private-api
