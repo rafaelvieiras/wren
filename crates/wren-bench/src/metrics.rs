@@ -122,8 +122,8 @@ fn align(a: &[String], b: &[String]) -> (usize, Vec<Op>) {
     for (i, row) in d.iter_mut().enumerate() {
         row[0] = i;
     }
-    for j in 0..=m {
-        d[0][j] = j;
+    for (j, cell) in d[0].iter_mut().enumerate() {
+        *cell = j;
     }
     for i in 1..=n {
         for j in 1..=m {
@@ -140,7 +140,11 @@ fn align(a: &[String], b: &[String]) -> (usize, Vec<Op>) {
         if i > 0 && j > 0 {
             let cost = usize::from(a[i - 1] != b[j - 1]);
             if d[i][j] == d[i - 1][j - 1] + cost {
-                ops.push(if cost == 0 { Op::Equal(i - 1, j - 1) } else { Op::Substitution(i - 1, j - 1) });
+                ops.push(if cost == 0 {
+                    Op::Equal(i - 1, j - 1)
+                } else {
+                    Op::Substitution(i - 1, j - 1)
+                });
                 i -= 1;
                 j -= 1;
                 continue;
@@ -273,7 +277,10 @@ mod tests {
 
     #[test]
     fn multiple_spaces_collapse() {
-        assert_eq!(normalize_words("um   dois \n três"), vec!["um", "dois", "três"]);
+        assert_eq!(
+            normalize_words("um   dois \n três"),
+            vec!["um", "dois", "três"]
+        );
     }
 
     // ---- WER ----

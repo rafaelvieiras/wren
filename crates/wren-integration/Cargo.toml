@@ -1,0 +1,11 @@
+[package]
+name = "wren-integration"
+description = "Cross-crate integration tests for the dictation pipeline, storage and feedback composition."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+wren-core = { path = "../wren-core" }
+wren-adapters = { path = "../wren-adapters" }
+serde_json = { workspace = true }

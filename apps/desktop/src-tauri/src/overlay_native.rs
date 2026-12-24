@@ -324,6 +324,20 @@ fn pick_alpha(caps: &wgpu::SurfaceCapabilities) -> Option<wgpu::CompositeAlphaMo
     .find(|m| caps.alpha_modes.contains(m))
 }
 
+/// True for CPU/software adapters (llvmpipe, lavapipe, SwiftShader, softpipe).
+/// They are never acceptable for the native overlay: their frames do not reach
+/// the X11 screen in our setup, and a surface that accepts presents but shows
+/// nothing makes a broken GPU path look healthy.
+fn is_software_device(device_type: wgpu::DeviceType, name: &str) -> bool {
+    if device_type == wgpu::DeviceType::Cpu {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    ["llvmpipe", "lavapipe", "swiftshader", "softpipe"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
 /// Initializes the GPU trying backends in order of TRANSPARENCY preference: on
 /// X11 Vulkan usually exposes only `Opaque`, while GL (EGL) inherits the ARGB
 /// visual of the GTK window. If no backend gives alpha, it uses the first one
@@ -492,6 +506,23 @@ fn try_backends(
                     continue;
                 }
             };
+
+        let adapter_info = adapter.get_info();
+        if is_software_device(adapter_info.device_type, &adapter_info.name) {
+            // llvmpipe/lavapipe (Mesa software Vulkan) can create a surface and
+            // "present" without ever showing a frame on X11 (documented above),
+            // so accepting it produces an invisible overlay while the session
+            // runs — the exact "visual feedback disappeared" failure mode.
+            // Reject it and let the caller log/destroy the window instead of
+            // silently keeping a ghost window.
+            log::warn!(
+                target: "wren::overlay",
+                "wgpu {backends:?}: rejected software adapter {} ({:?}); a hardware GPU is required for the overlay",
+                adapter_info.name,
+                adapter_info.device_type
+            );
+            continue;
+        }
 
         let caps = surface.get_capabilities(&adapter);
         let alpha = pick_alpha(&caps);
@@ -1061,3 +1092,40 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     return vec4<f32>(color * alpha, alpha);
 }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::{is_software_device, STATE_DONE, STATE_ERROR, STATE_RECORDING, STATE_TRANSCRIBING};
+    use wgpu::DeviceType;
+
+    #[test]
+    fn software_adapters_are_rejected() {
+        assert!(is_software_device(DeviceType::Cpu, "anything"));
+        assert!(is_software_device(
+            DeviceType::Other,
+            "llvmpipe (LLVM 20.1.2, 256 bits)"
+        ));
+        assert!(is_software_device(DeviceType::Other, "lavapipe"));
+        assert!(is_software_device(DeviceType::Other, "SwiftShader"));
+        assert!(!is_software_device(
+            DeviceType::DiscreteGpu,
+            "NVIDIA GeForce GTX 1050 Ti"
+        ));
+        assert!(!is_software_device(
+            DeviceType::IntegratedGpu,
+            "Intel Iris Xe"
+        ));
+    }
+
+    #[test]
+    fn overlay_states_are_distinct() {
+        // The shader branches on these numeric values; keep them stable and
+        // different per state so a state change cannot silently render as done.
+        let states = [STATE_RECORDING, STATE_TRANSCRIBING, STATE_DONE, STATE_ERROR];
+        for (i, a) in states.iter().enumerate() {
+            for b in &states[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+    }
+}

@@ -6973,6 +6973,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "wren-integration"
+version = "0.4.1"
+dependencies = [
+ "serde_json",
+ "wren-adapters",
+ "wren-core",
+]
+
+[[package]]
 name = "writeable"
 version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

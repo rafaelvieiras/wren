@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Added
+- CI pipeline (`.github/workflows/ci.yml`) on PR/push: repository lints,
+  `rustfmt`, `clippy -D warnings`, unit + cross-crate integration tests
+  (`crates/wren-integration`), frontend build, and a headless desktop smoke
+  test on Xvfb (Settings webview paint check + native overlay guard). macOS
+  and Windows compile checks run on every PR, catching platform build breaks
+  before a release tag. `scripts/ci.sh` mirrors the Linux job locally.
+- `scripts/lint.mjs`: i18n key/interpolation parity and static `t()` usage,
+  Tauri IPC command/event contract, version/CHANGELOG/macOS deployment target
+  consistency, `wren-core` dependency boundary, and platform-guard lints.
+- `WREN_TEST_OVERLAY_MS` diagnostic hook to open the native overlay without a
+  microphone/provider (used by the smoke test).
+
+### Fixed
+- **Visual feedback on a software GPU fallback:** the native overlay now
+  rejects CPU/software adapters (llvmpipe/lavapipe/SwiftShader/softpipe). These
+  adapters accept a surface but do not present frames on X11, so the overlay
+  used to exist invisibly while the session ran. When no hardware GPU is
+  usable, Wren logs the rejection and removes the window instead of keeping a
+  ghost window.
 
 ## [0.4.1] - 2026-12-24
 ### Fixed

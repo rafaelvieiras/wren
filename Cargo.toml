@@ -5,6 +5,7 @@ members = [
     "crates/wren-adapters",
     "crates/wren-embedded",
     "crates/wren-bench",
+    "crates/wren-integration",
     "apps/desktop/src-tauri",
 ]
 

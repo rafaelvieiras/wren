@@ -42,6 +42,30 @@ npx tsc --noEmit     # typecheck only
 
 Run a single Rust test: `cargo test -p <crate> <test_name>`.
 
+## CI contract (run before every PR)
+
+`.github/workflows/ci.yml` runs the same checks as the local script:
+
+```bash
+scripts/ci.sh
+```
+
+That script runs, in order: `node scripts/lint.mjs` (i18n parity + static
+keys, Tauri IPC/event contract, version/CHANGELOG/macOS deployment target
+consistency, `wren-core` dependency boundary, WebKit/overlay regression guards),
+`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets
+--all-features -- -D warnings`, `cargo test --workspace` (unit +
+`crates/wren-integration` cross-crate tests), the frontend build with an
+embedded debug binary, and `scripts/smoke.sh` — a real desktop smoke test on
+Xvfb (no Docker/VM) that opens Settings, asserts the webview painted, and
+exercises the native overlay (accepting a hardware GPU or requiring a clean
+software-adapter rejection with no ghost window).
+
+`crates/wren-integration` holds the cross-crate pipeline tests (composite
+feedback order, batch fallback exactly once, settings/history/recording
+round-trips). Add a regression test there or in the relevant crate whenever a
+bug could have been caught before a release.
+
 ## Language & i18n rules
 
 - **All code, comments, and identifiers are in English.** No Portuguese in

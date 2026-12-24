@@ -127,11 +127,26 @@ fn audio_loop(rx: Receiver<Cue>) {
     while let Ok(cue) = rx.recv() {
         let notes: &[Note] = match cue {
             // Start: a short, mid-range note.
-            Cue::Start => &[Note { freq: 660.0, ms: 90 }],
+            Cue::Start => &[Note {
+                freq: 660.0,
+                ms: 90,
+            }],
             // Done: two ascending notes — sounds "completed".
-            Cue::Done => &[Note { freq: 660.0, ms: 70 }, Note { freq: 880.0, ms: 120 }],
+            Cue::Done => &[
+                Note {
+                    freq: 660.0,
+                    ms: 70,
+                },
+                Note {
+                    freq: 880.0,
+                    ms: 120,
+                },
+            ],
             // Error: a low, longer note, distinct from the others.
-            Cue::Error => &[Note { freq: 233.0, ms: 180 }],
+            Cue::Error => &[Note {
+                freq: 233.0,
+                ms: 180,
+            }],
         };
 
         // One Player per burst; the thread is dedicated, so blocking on it during

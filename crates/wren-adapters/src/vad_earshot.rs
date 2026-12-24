@@ -42,7 +42,9 @@ pub struct EarshotVad {
 
 impl EarshotVad {
     pub fn new(compress_pauses_over_ms: Option<u64>) -> Self {
-        EarshotVad { compress_pauses_over_ms }
+        EarshotVad {
+            compress_pauses_over_ms,
+        }
     }
 }
 
@@ -87,12 +89,16 @@ pub(crate) fn trim_and_compress_pauses(
         Some(threshold_ms) => {
             let mut segment_start = start;
             let mut prev_speech = first;
-            for (i, _) in speech.iter().enumerate().skip(first + 1).filter(|(_, &s)| s) {
+            for (i, _) in speech
+                .iter()
+                .enumerate()
+                .skip(first + 1)
+                .filter(|(_, &s)| s)
+            {
                 let gap_frames = i - prev_speech - 1;
                 // Only compress if the gap exceeds the threshold AND there is core
                 // left beyond the residue — a gap ≤ threshold stays intact.
-                if gap_frames as u64 * FRAME_MS > threshold_ms
-                    && gap_frames > PAUSE_RESIDUE_FRAMES
+                if gap_frames as u64 * FRAME_MS > threshold_ms && gap_frames > PAUSE_RESIDUE_FRAMES
                 {
                     // Close the stretch half-a-residue after the previous speech…
                     let close = (prev_speech + 1 + PAUSE_RESIDUE_FRAMES / 2) * FRAME_SAMPLES;
@@ -120,7 +126,10 @@ impl Vad for EarshotVad {
         // Fail-open: the detector only understands 16 kHz — a VAD limitation can
         // never discard the user's dictation (passes whole, without compression).
         if clip.sample_rate != 16_000 {
-            return VadOutcome::Speech { clip: clip.clone(), speech_ms: clip.duration_ms };
+            return VadOutcome::Speech {
+                clip: clip.clone(),
+                speech_ms: clip.duration_ms,
+            };
         }
 
         // Detector on the heap: ~8 KiB of state, and a fresh one per clip avoids
@@ -128,7 +137,9 @@ impl Vad for EarshotVad {
         let mut detector = earshot::Detector::default_boxed();
         let speech: Vec<bool> = clip
             .samples
-            .chunks_exact(FRAME_SAMPLES)
+            .as_chunks::<FRAME_SAMPLES>()
+            .0
+            .iter()
             .map(|frame| detector.predict_i16(frame) > SPEECH_THRESHOLD)
             .collect();
 
@@ -142,7 +153,11 @@ impl Vad for EarshotVad {
         let duration_ms = samples.len() as u64 * 1000 / clip.sample_rate.max(1) as u64;
 
         VadOutcome::Speech {
-            clip: AudioClip { samples, sample_rate: clip.sample_rate, duration_ms },
+            clip: AudioClip {
+                samples,
+                sample_rate: clip.sample_rate,
+                duration_ms,
+            },
             // speech_ms measures real speech (speech frames × 16 ms) — the use
             // case's <300 ms gate is not affected by the compression.
             speech_ms: speech_frames * FRAME_MS,
@@ -176,7 +191,10 @@ mod tests {
             duration_ms: 1_000,
         };
         match EarshotVad::new(Some(2000)).gate_and_trim(&clip) {
-            VadOutcome::Speech { clip: out, speech_ms } => {
+            VadOutcome::Speech {
+                clip: out,
+                speech_ms,
+            } => {
                 assert_eq!(out.samples.len(), 48_000);
                 assert_eq!(speech_ms, 1_000);
             }
@@ -190,7 +208,7 @@ mod tests {
     /// track which frames survived the compression.
     fn indexed_samples(total_frames: usize) -> Vec<i16> {
         (0..total_frames)
-            .flat_map(|f| std::iter::repeat(f as i16).take(FRAME_SAMPLES))
+            .flat_map(|f| std::iter::repeat_n(f as i16, FRAME_SAMPLES))
             .collect()
     }
 
@@ -205,7 +223,12 @@ mod tests {
 
     /// Frames present in the result (first sample of each frame).
     fn frames_of(samples: &[i16]) -> Vec<i16> {
-        samples.chunks_exact(FRAME_SAMPLES).map(|f| f[0]).collect()
+        samples
+            .as_chunks::<FRAME_SAMPLES>()
+            .0
+            .iter()
+            .map(|f| f[0])
+            .collect()
     }
 
     #[test]
@@ -220,8 +243,7 @@ mod tests {
 
         // Kept: speech 0..20 + 12 padding frames after (20..32),
         // then 12 frames before the next speech (208..220) + speech 220..240.
-        let expected: Vec<i16> =
-            (0..32).chain(208..240).map(|f| f as i16).collect();
+        let expected: Vec<i16> = (0..32).chain(208..240).map(|f| f as i16).collect();
         assert_eq!(kept, expected);
         // The total silence residue in place of the gap: 24 frames ≈ 384 ms.
         assert_eq!(kept.len(), 20 + PAUSE_RESIDUE_FRAMES + 20);
@@ -288,7 +310,7 @@ mod tests {
     fn no_speech_in_flags_returns_samples_intact() {
         // Fail-open of the pure function: the NoSpeech gate is the caller's decision.
         let samples = indexed_samples(40);
-        let out = trim_and_compress_pauses(&samples, &vec![false; 40], Some(2000));
+        let out = trim_and_compress_pauses(&samples, &[false; 40], Some(2000));
         assert_eq!(out, samples);
     }
 
@@ -296,7 +318,7 @@ mod tests {
     fn inconsistent_flags_with_samples_return_intact() {
         // Fail-open: an internal inconsistency never discards dictation.
         let samples = indexed_samples(40);
-        let out = trim_and_compress_pauses(&samples, &vec![true; 7], Some(2000));
+        let out = trim_and_compress_pauses(&samples, &[true; 7], Some(2000));
         assert_eq!(out, samples);
     }
 }
@@ -323,7 +345,9 @@ mod debug_probs {
 
         let mut detector = earshot::Detector::default_boxed();
         let probs: Vec<f32> = norm
-            .chunks_exact(FRAME_SAMPLES)
+            .as_chunks::<FRAME_SAMPLES>()
+            .0
+            .iter()
             .map(|f| detector.predict_i16(f))
             .collect();
         let total = probs.len();
