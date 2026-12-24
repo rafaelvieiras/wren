@@ -6886,7 +6886,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "wren"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bytemuck",
  "gtk",
@@ -6909,7 +6909,7 @@ dependencies = [
 
 [[package]]
 name = "wren-adapters"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "arboard",
  "audioadapter-buffers",
@@ -6937,7 +6937,7 @@ dependencies = [
 
 [[package]]
 name = "wren-bench"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "hound",
  "serde",
@@ -6949,7 +6949,7 @@ dependencies = [
 
 [[package]]
 name = "wren-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -6958,7 +6958,7 @@ dependencies = [
 
 [[package]]
 name = "wren-embedded"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "base64 0.22.1",
  "dirs 6.0.0",
