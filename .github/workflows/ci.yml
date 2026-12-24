@@ -111,5 +111,16 @@ jobs:
         working-directory: apps/desktop
         run: npm run build
 
-      - name: Rust check (all targets)
+      # On macOS, tauri.macos.conf.json turns on `macOSPrivateApi`, and the
+      # Tauri build script's manifest allowlist rejects plain `cargo check`
+      # (target-specific Cargo.toml deps are not seen by that check; the
+      # Tauri CLI reconciles the feature on build). Use the same Tauri build
+      # path as release (debug, no bundle) so the macOS check matches release.
+      - name: Rust check (all targets, Linux/Windows)
+        if: runner.os != 'macOS'
         run: cargo check --workspace --all-targets
+
+      - name: Build desktop app (debug, macOS)
+        if: runner.os == 'macOS'
+        working-directory: apps/desktop
+        run: npm run tauri build -- --debug --no-bundle
