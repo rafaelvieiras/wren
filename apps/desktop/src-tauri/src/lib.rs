@@ -891,6 +891,17 @@ pub fn run() {
                 windows::open_settings_window(&handle);
             }
 
+            // Diagnostic trigger: WREN_TEST_OVERLAY_MS=1500 opens the native
+            // overlay for that duration without audio/provider (CI smoke test).
+            if let Ok(raw) = std::env::var("WREN_TEST_OVERLAY_MS") {
+                let hold_ms = raw.parse::<u64>().unwrap_or(1500);
+                log::info!(
+                    target: "wren::overlay",
+                    "diagnostic overlay requested for {hold_ms}ms"
+                );
+                feedback::run_diagnostic_overlay(handle.clone(), hold_ms);
+            }
+
             // Diagnostic trigger: WREN_TEST_TOGGLE="2000,8000" simulates the
             // shortcut at the given instants in ms (useful in CI/tests without a keyboard).
             if let Ok(spec) = std::env::var("WREN_TEST_TOGGLE") {

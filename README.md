@@ -122,7 +122,12 @@ npm run tauri build  # produce a release bundle for your platform
 cargo build          # build all Rust crates
 cargo test           # run the test suite
 cargo clippy         # lint the Rust code
+scripts/ci.sh        # full local CI: lints, tests, integration, Xvfb smoke test
 ```
+
+`scripts/ci.sh` mirrors `.github/workflows/ci.yml` (Linux). It also needs
+`xvfb`, `x11-utils` (`xwininfo`) and `imagemagick` (`import`/`identify`) for the
+headless desktop smoke test; no Docker or VM is required.
 
 ## Architecture
 

@@ -238,7 +238,7 @@ fn build_stream(
 
     let stream = match config.sample_format() {
         cpal::SampleFormat::F32 => device.build_input_stream(
-            stream_config.clone(),
+            stream_config,
             {
                 // Live tap state: canonicalizes each callback block for the
                 // stream while the raw samples still accumulate for `stop()`.

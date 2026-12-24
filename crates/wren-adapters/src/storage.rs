@@ -21,11 +21,15 @@ fn storage_err<E: std::fmt::Display>(e: E) -> PortError {
 }
 
 pub fn default_config_dir() -> PathBuf {
-    dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("wren")
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("wren")
 }
 
 pub fn default_data_dir() -> PathBuf {
-    dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("wren")
+    dirs::data_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("wren")
 }
 
 pub struct JsonSettingsStore {
@@ -155,7 +159,7 @@ impl JsonlHistoryStore {
         let file = fs::File::open(&self.path).map_err(storage_err)?;
         Ok(BufReader::new(file)
             .lines()
-            .filter_map(|line| line.ok())
+            .map_while(Result::ok)
             .filter_map(|line| serde_json::from_str(&line).ok())
             .collect())
     }
@@ -271,11 +275,26 @@ impl RecordingStore for WavRecordingStore {
                 .collect()
         };
         let duration_ms = samples.len() as u64 * 1000 / spec.sample_rate.max(1) as u64;
-        Ok(AudioClip { samples, sample_rate: spec.sample_rate, duration_ms })
+        Ok(AudioClip {
+            samples,
+            sample_rate: spec.sample_rate,
+            duration_ms,
+        })
     }
 
     fn delete(&self, key: &str) {
         let _ = fs::remove_file(key);
+    }
+}
+
+pub struct SystemClock;
+
+impl wren_core::Clock for SystemClock {
+    fn now_ms(&self) -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
     }
 }
 
@@ -472,16 +491,5 @@ mod tests {
 
         assert!(store.resolve(999, &transcript).is_err());
         let _ = fs::remove_dir_all(&dir);
-    }
-}
-
-pub struct SystemClock;
-
-impl wren_core::Clock for SystemClock {
-    fn now_ms(&self) -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0)
     }
 }

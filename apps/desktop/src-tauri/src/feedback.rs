@@ -130,3 +130,21 @@ impl Feedback for TauriFeedback {
         self.destroy_overlay_after(Duration::ZERO);
     }
 }
+
+/// Diagnostic overlay session for smoke tests (`WREN_TEST_OVERLAY_MS`): opens
+/// the real native bubble for `hold_ms` with a moving level, then cancels it.
+/// Uses the same code path as a dictation session without needing a microphone
+/// or provider. Failures are logged by `TauriFeedback`/`overlay_native`.
+pub fn run_diagnostic_overlay(app: AppHandle, hold_ms: u64) {
+    let feedback = Arc::new(TauriFeedback::new(app));
+    feedback.recording_started();
+    let worker = feedback.clone();
+    std::thread::spawn(move || {
+        let steps = 8u64;
+        for i in 0..steps {
+            std::thread::sleep(Duration::from_millis(hold_ms / steps.max(1)));
+            worker.audio_level(((i + 1) as f32 / steps as f32).min(1.0));
+        }
+        worker.cancelled();
+    });
+}
