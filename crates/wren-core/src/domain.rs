@@ -714,6 +714,15 @@ impl Default for Settings {
     }
 }
 
+/// States of a dictation session (doc 02: DictationSession).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionState {
+    Idle,
+    Recording,
+    Transcribing,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1017,13 +1026,4 @@ mod tests {
             serde_json::from_str(&raw.replace('}', r#", "progressive_typing": false }"#)).unwrap();
         assert!(!explicit.progressive_typing);
     }
-}
-
-/// States of a dictation session (doc 02: DictationSession).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SessionState {
-    Idle,
-    Recording,
-    Transcribing,
 }
