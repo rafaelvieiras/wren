@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-24
+### Fixed
+- **Linux/NVIDIA (X11):** opening a webview window (Settings) no longer aborts
+  with `Could not create GBM EGL display: EGL_NOT_INITIALIZED`. Wren sets
+  `WEBKIT_DISABLE_DMABUF_RENDERER=1` before starting Tauri when the NVIDIA driver
+  is present on X11 and the user did not set that variable explicitly. This was
+  a latent WebKitGTK DMA-BUF issue, not specific to a single feature release.
+
 ## [0.4.0] - 2026-12-23
 ### Added
 - **Live dictation** with two sources: the embedded engine now runs on

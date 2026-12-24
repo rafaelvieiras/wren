@@ -19,6 +19,8 @@ env:
 
     **Highlights:** live transcription — embedded (`transcribe-cpp`) and remote WebSocket providers — with optional progressive typing into the focused window.
 
+    **v0.4.1 fix:** Linux/NVIDIA (X11) no longer aborts when opening Settings (`EGL_NOT_INITIALIZED` / GBM).
+
     > **Debian/Ubuntu:** install through `apt` — `curl -fsSL https://apt.rafaelvieiras.com/setup.sh | sudo sh`, then `sudo apt install wren` (Debian 13+, Ubuntu 24.04+). `apt` handles updates from then on.
     >
     > **Heads-up:** Wren isn't code-signed yet, so your OS may warn that the app is "unrecognized":
