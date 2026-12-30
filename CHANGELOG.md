@@ -20,6 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   microphone/provider (used by the smoke test).
 
 ### Fixed
+- **X11 client leak per overlay session:** the native overlay asked tao for the
+  display handle on every session, and tao opens (and never closes) a new X11
+  connection per call. One connection leaked per dictation; after ~256 sessions
+  the X server hit MAXCLIENTS and refused every new client, so text delivery
+  failed with "could not establish x11 connection". The display handle is now
+  captured once per process and reused across sessions.
 - **Visual feedback on a software GPU fallback:** the native overlay now
   rejects CPU/software adapters (llvmpipe/lavapipe/SwiftShader/softpipe). These
   adapters accept a surface but do not present frames on X11, so the overlay

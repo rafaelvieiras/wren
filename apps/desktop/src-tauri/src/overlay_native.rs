@@ -4,7 +4,7 @@
 //! exists and is destroyed with it.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -342,12 +342,31 @@ fn is_software_device(device_type: wgpu::DeviceType, name: &str) -> bool {
 /// X11 Vulkan usually exposes only `Opaque`, while GL (EGL) inherits the ARGB
 /// visual of the GTK window. If no backend gives alpha, it uses the first one
 /// that works (opaque pill, with a warning).
-/// tao opens a NEW X11 connection on each `display_handle()` (and leaks it, so
-/// the pointer stays valid). We capture display+window ONCE and use the same
-/// values in the instance and the surface — otherwise wgpu's equality check
-/// fails and the GL backend never initializes.
+/// tao opens a NEW X11 connection on each `display_handle()` call and never
+/// closes it (leaks it, so the pointer stays valid). The display handle is
+/// process-wide, so it is captured ONCE per process and reused across every
+/// overlay session and between the wgpu instance and the surface (wgpu's
+/// equality check requires both to carry the same value, otherwise the GL
+/// backend never initializes). Capturing per session would leak one X11
+/// client connection per dictation; after ~256 sessions the X server hits
+/// MAXCLIENTS and refuses every new client (text delivery then fails with
+/// "could not establish x11 connection").
 #[derive(Debug)]
 struct CapturedDisplay(raw_window_handle::RawDisplayHandle);
+impl CapturedDisplay {
+    fn get(
+        window: &tauri::window::Window,
+    ) -> Result<raw_window_handle::RawDisplayHandle, raw_window_handle::HandleError> {
+        static DISPLAY: OnceLock<CapturedDisplay> = OnceLock::new();
+        use raw_window_handle::HasDisplayHandle;
+        if let Some(display) = DISPLAY.get() {
+            return Ok(display.0);
+        }
+        let raw = window.display_handle()?.as_raw();
+        let _ = DISPLAY.set(CapturedDisplay(raw));
+        Ok(DISPLAY.get().expect("display handle was just set").0)
+    }
+}
 impl raw_window_handle::HasDisplayHandle for CapturedDisplay {
     fn display_handle(
         &self,
@@ -367,8 +386,8 @@ unsafe impl Sync for CapturedDisplay {}
 /// up, so a stale "skip GL" decision (e.g. after a GPU/driver change) can't
 /// permanently break the overlay.
 fn init_gpu(window: &tauri::window::Window) -> Result<Gpu, Box<dyn std::error::Error>> {
-    use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
-    let raw_display = window.display_handle()?.as_raw();
+    use raw_window_handle::HasWindowHandle;
+    let raw_display = CapturedDisplay::get(window)?;
     let raw_window = window.window_handle()?.as_raw();
 
     let store = window
@@ -428,10 +447,10 @@ fn init_gpu(window: &tauri::window::Window) -> Result<Gpu, Box<dyn std::error::E
 /// wasn't the candidate that actually ended up providing alpha) — the raw
 /// signal `GpuBackendLearning::record_sample` needs.
 ///
-/// tao opens a NEW X11 connection on each `display_handle()` (and leaks it, so
-/// the pointer stays valid). We capture display+window ONCE and use the same
-/// values in the instance and the surface — otherwise wgpu's equality check
-/// fails and the GL backend never initializes.
+/// `raw_display` comes from `CapturedDisplay::get` (captured once per process,
+/// see its docs); `raw_window` belongs to the current overlay window. Both
+/// values are used for the instance and the surface — otherwise wgpu's
+/// equality check fails and the GL backend never initializes.
 fn try_backends(
     raw_display: raw_window_handle::RawDisplayHandle,
     raw_window: raw_window_handle::RawWindowHandle,
